@@ -98,6 +98,18 @@ h1 { font: 700 1.75rem/1.15 var(--display); margin: 0.125rem 0 0.375rem; text-wr
 .untag { all: unset; cursor: pointer; margin-left: 0.25rem; }
 .untag:focus-visible, .link:focus-visible { outline: 0.125rem solid var(--accent); }
 .tagrow { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; }
+/* A trigger: when it fires, then what the session does, one line until clicked open. */
+.trigs { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.625rem; }
+.trigs li { display: grid; grid-template-areas: "when fired x" "do do do"; grid-template-columns: 1fr auto auto; gap: 0.125rem 0.5rem; align-items: baseline; }
+.trigs .pill { grid-area: when; justify-self: start; }
+.trigs .fired-at { grid-area: fired; }
+.trigs .untag { grid-area: x; }
+.trigs li.fired { opacity: .6; }
+.trigs details { grid-area: do; padding-left: 0.5rem; contain: inline-size; } /* its one-line text must not widen the dialog */
+.trigs summary { list-style: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trigs summary::-webkit-details-marker { display: none; }
+.trigs details[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.trigs .fired-at { font: 0.75rem var(--mono); color: var(--muted); white-space: nowrap; }
 /* The filter: a dropdown of checkbox groups; what's unchecked is hidden. Each row's "only" shows on hover or focus. */
 .filter { position: relative; display: inline-block; margin-top: 0.625rem; }
 #search { width: 14rem; margin-top: 0.625rem; margin-left: 0.25rem; }
@@ -392,7 +404,7 @@ function renderDialog(fresh) {
     <div style="display:grid;gap:0.25rem"><label for="f-tag">Tags</label><div class="tagrow"><span id="d-tags" style="display:contents"></span>
       <input type="text" id="f-tag" list="tag-list" maxlength="40" placeholder="Add a tag, Enter" style="width:12rem"></div><datalist id="tag-list"></datalist></div>
     <div style="display:grid;gap:0.25rem"><label for="f-trig-do">Triggers: once this happens, an agent session does this</label>
-      <div class="tagrow"><span id="d-trigs" style="display:contents"></span></div>
+      <ul class="trigs" id="d-trigs"></ul>
       ${trigField('<button type="button" class="btn" id="f-trig-add">Add trigger</button>')}</div>
     <div><h3>History</h3><ol class="tl" id="d-hist" style="margin-top:0.5rem"></ol></div>
     <div class="actions">
@@ -424,7 +436,7 @@ function renderDialog(fresh) {
   if (document.activeElement !== $("f-urgency")) $("f-urgency").value = t.urgency || "";
   if (document.activeElement !== $("f-importance")) $("f-importance").value = t.importance || "";
   put($("d-tags"), (t.tags || []).map((g) => `<span class="pill tag">${esc(g)}<button type="button" class="untag" data-untag="${esc(g)}" aria-label="Remove tag ${esc(g)}">×</button></span>`).join(""));
-  put($("d-trigs"), (t.triggers || []).map((x, i) => `<span class="pill tag">${esc(trigWhen(x))}: ${esc(x.do)}${x.fired ? ` · fired ${dm(x.fired)}` : ""}<button type="button" class="untag" data-untrig="${i}" aria-label="Remove trigger ${esc(trigWhen(x))}">×</button></span>`).join(""));
+  put($("d-trigs"), (t.triggers || []).map((x, i) => `<li${x.fired ? ' class="fired"' : ""}><span class="pill tag">${esc(trigWhen(x))}</span><details><summary>${esc(x.do)}</summary></details>${x.fired ? `<span class="fired-at">fired ${dm(x.fired)}</span>` : ""}<button type="button" class="untag" data-untrig="${i}" aria-label="Remove trigger ${esc(trigWhen(x))}">×</button></li>`).join(""));
   // Suggest every tag in use that this task doesn't have yet.
   put($("tag-list"), allTags().filter((g) => !(t.tags || []).includes(g)).map((g) => `<option value="${esc(g)}">`).join(""));
   put($("d-hist"), (t.history || []).slice().reverse().map((e) =>
@@ -663,7 +675,7 @@ const TRIG = { on: ["a linked PR reaches branch", "text", "development"], jiraSt
 const trigField = (add) => `<div class="tagrow"><select id="f-trig-kind" aria-label="Fires when">${Object.entries(TRIG).map(([k, [l]]) => `<option value="${k}">${l}</option>`).join("")}</select>
   <input type="text" id="f-trig-on" maxlength="100" placeholder="development" aria-label="Branch" style="width:11rem">
   <input type="text" id="f-trig-do" maxlength="500" placeholder="e.g. tell Bar it's on dev" style="flex:1;min-width:10rem">${add}</div>`;
-const trigWhen = (x) => x.at ? `at ${dm(x.at)} ${hm(x.at)}` : x.jiraStatus ? `on Jira ${x.jiraStatus}` : `on ${x.on}`;
+const trigWhen = (x) => x.at ? `at ${dm(x.at)} ${hm(x.at)}` : x.jiraStatus ? `Jira reaches ${x.jiraStatus}` : `PR reaches ${x.on}`;
 function trigKind() {
   const [l, type, ph] = TRIG[$("f-trig-kind").value], v = $("f-trig-on");
   v.type = type; v.placeholder = ph; v.value = ""; v.setAttribute("aria-label", l);
