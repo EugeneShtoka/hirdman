@@ -318,6 +318,9 @@ const visible = (t) => found(t) && Object.entries(hide).every(([dim, off]) => {
 });
 const carried = (t) => t.since ? Math.round((new Date(today) - new Date(t.since)) / 864e5) : 0;
 
+// The session's pill opens it on claude.ai/code, where the Claude app takes the link on a phone.
+const sessionLink = (t, pill) => t.job.remote ? `<a href="https://claude.ai/code/${esc(t.job.remote)}" target="_blank" rel="noopener" title="Open the session on claude.ai/code">${pill}</a>` : pill;
+
 function pills(t) {
   const [gl, gc] = GROUP[t.group] || [t.group || "", ""], out = [];
   if (t.area && t.area !== "work") out.push(`<span class="pill">${esc(areaName(t.area))}</span>`);
@@ -326,8 +329,8 @@ function pills(t) {
   if (t.urgency && t.urgency !== "medium") out.push(`<span class="pill ${t.urgency === "high" ? "crit" : ""}">urgency ${esc(t.urgency)}</span>`);
   if (t.importance && t.importance !== "medium") out.push(`<span class="pill ${t.importance === "high" ? "warn" : ""}">importance ${esc(t.importance)}</span>`);
   if (t.job && t.job.question) out.push(`<span class="pill warn">Agent asks</span>`);
-  if (running(t)) out.push(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`);
-  else if (t.job && t.job.pane) out.push(`<span class="pill">session open</span>`);
+  if (running(t)) out.push(sessionLink(t, `<span class="pill run">Agent: ${esc(t.job.action)}…</span>`));
+  else if (t.job && t.job.pane) out.push(sessionLink(t, `<span class="pill">session open</span>`));
   else if (t.job && t.job.status === "failed") out.push(`<span class="pill crit">${esc(t.job.action)} failed</span>`);
   for (const k of t.jira || []) if ((t.jiraStatus || {})[k]) out.push(`<span class="pill">${esc(k)} ${esc(t.jiraStatus[k])}</span>`);
   if (preQa(t).length) out.push(`<span class="pill warn">Jira not in QA</span>`);
@@ -572,7 +575,7 @@ $("lanes").addEventListener("keydown", (e) => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches(".card")) { e.preventDefault(); e.target.click(); }
 });
 $("lanes").addEventListener("click", (e) => {
-  const c = e.target.closest(".card"); if (!c) return;
+  const c = e.target.closest(".card"); if (!c || e.target.closest("a")) return;
   openId = c.dataset.id; renderDialog(true); $("dlg").showModal();
 });
 // Drag a card to another lane to change its status, or onto another card to combine the two (desktop only; HTML5 drag events don't fire on touch).

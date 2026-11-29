@@ -87,6 +87,7 @@ type Job struct {
 	Session   string     `json:"session,omitempty"`   // button jobs: the agent session's name, for remote control
 	Pane      string     `json:"pane,omitempty"`      // button jobs: its session's id in its host, a wezterm pane id by default
 	SessionID string     `json:"sessionId,omitempty"` // button jobs: the agent session's id, to resume it by; the task's next session resumes it too
+	Remote    string     `json:"remote,omitempty"`    // button jobs: its remote-control session on claude.ai/code, reported by its hooks
 	Retries   int        `json:"retries,omitempty"`   // how often the board resumed or continued the session, see maxRetries
 	Rules     []string   `json:"rules,omitempty"`     // button jobs: the actions whose rules the session was given, so a press into it repeats none
 	// Question is the AskUserQuestion input the session waits on Eugene to answer on the board, see handleAsk.
@@ -1450,7 +1451,7 @@ func (b *Board) start(t *Task, req actRequest) {
 	switch {
 	case err != nil:
 	case !req.Fresh && b.sessionPane(prev):
-		verb, t.Job.Session, t.Job.Pane = "Continued", prev.Session, prev.Pane
+		verb, t.Job.Session, t.Job.Pane, t.Job.Remote = "Continued", prev.Session, prev.Pane, prev.Remote
 		err = b.sendText(t.Job.Pane, prompt)
 	default:
 		idFlag := "--resume"
@@ -1499,7 +1500,8 @@ func (b *Board) spawnSession(ag Agent, dir, id, name string, args ...string) (st
 	post := func(path string) string {
 		return fmt.Sprintf("curl -s -X POST '%s/api/tasks/%s/%s' -H 'Content-Type: application/json' --data-binary @-", b.selfURL, url.PathEscape(id), path)
 	}
-	onSession := []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": post("session")}}}}
+	// Its remote-control id is in the env Claude Code gives its hooks once it is connected.
+	onSession := []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": post("session") + ` -H "Hirdman-Remote: $CLAUDE_CODE_BRIDGE_SESSION_ID"`}}}}
 	settings, err := json.Marshal(map[string]any{"hooks": map[string]any{
 		"PreToolUse": []any{map[string]any{
 			"matcher": "AskUserQuestion", "hooks": []any{map[string]any{"type": "command", "command": post("ask"), "timeout": 86400}}}},
@@ -1742,7 +1744,8 @@ func (b *Board) resume(t *Task) bool {
 // handleSessionHook takes a session's Stop, StopFailure and SessionEnd hooks (see spawnSession). A turn that ends before
 // the report goes into the history as the agent's message, as the board sees nothing else of its terminal. A turn stopped
 // by a passing API error is continued after a backoff, up to maxRetries times a job; any other is noted for Eugene.
-// Eugene exiting the session ends its job, so it isn't resumed.
+// Eugene exiting the session ends its job, so it isn't resumed. Each hook also brings the session's remote-control id,
+// which the page links to.
 func (b *Board) handleSessionHook(w http.ResponseWriter, r *http.Request) {
 	var hook struct {
 		Event  string `json:"hook_event_name"`
@@ -1763,6 +1766,11 @@ func (b *Board) handleSessionHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j := t.Job
+	remote := r.Header.Get("Hirdman-Remote")
+	learned := remoteRe.MatchString(remote) && remote != j.Remote
+	if learned {
+		j.Remote = remote
+	}
 	switch {
 	case hook.Event == "Stop" && hook.Last != "":
 		b.note(t, "agent", "message", hook.Last)
@@ -1779,7 +1787,7 @@ func (b *Board) handleSessionHook(w http.ResponseWriter, r *http.Request) {
 		time.AfterFunc(wait, func() { b.continueSession(id, j) })
 	case hook.Event == "StopFailure":
 		b.note(t, "agent", "session", fmt.Sprintf("Session %q stopped: %s. It waits for you in its terminal.", j.Session, cmp.Or(hook.Last, hook.Error)))
-	default:
+	case !learned:
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1789,6 +1797,9 @@ func (b *Board) handleSessionHook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// remoteRe is a claude.ai/code session id, which goes into the page's link.
+var remoteRe = regexp.MustCompile(`^session_[A-Za-z0-9]+$`)
 
 // mcpInstructions reach every Claude Code session that has the board's MCP server, a resumed one too, which keeps none of
 // the hooks spawnSession gave it.
@@ -2031,7 +2042,7 @@ func (b *Board) run(ag Agent, id, dir, action, prompt string, prev *Job, flags [
 	now := time.Now()
 	t.Job = &Job{Action: action, Status: status, StartedAt: t.Job.StartedAt, EndedAt: &now}
 	if prev != nil {
-		t.Job.Session, t.Job.Pane, t.Job.SessionID, t.Job.Rules = prev.Session, prev.Pane, prev.SessionID, prev.Rules
+		t.Job.Session, t.Job.Pane, t.Job.SessionID, t.Job.Rules, t.Job.Remote = prev.Session, prev.Pane, prev.SessionID, prev.Rules, prev.Remote
 	}
 	b.note(t, "agent", action, text)
 	if err := b.save(); err != nil {
