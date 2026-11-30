@@ -42,6 +42,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -1237,6 +1238,36 @@ func (b *Board) handleAttach(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, t)
 }
 
+// handleFile serves one of the task's attached files for the page to open. Text of any kind goes out as plain text,
+// so the browser shows it instead of downloading or rendering it, and no script in a file may run on the board's origin.
+func (b *Board) handleFile(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	path := ""
+	b.mu.Lock()
+	if t, ok := b.st.Tasks[r.PathValue("id")]; ok {
+		if i := slices.IndexFunc(t.Files, func(f string) bool { return filepath.Base(f) == name }); i >= 0 {
+			path = t.Files[i]
+		}
+	}
+	b.mu.Unlock()
+	f, err := os.Open(path)
+	if path == "" || err != nil {
+		writeJSON(w, 404, map[string]string{"error": "no such file"})
+		return
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.HasPrefix(mime.TypeByExtension(filepath.Ext(name)), "text/") {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	w.Header().Set("Content-Security-Policy", "script-src 'none'")
+	http.ServeContent(w, r, name, fi.ModTime(), f)
+}
+
 func saveUpload(fh *multipart.FileHeader, path string) error {
 	src, err := fh.Open()
 	if err != nil {
@@ -2142,6 +2173,7 @@ func (b *Board) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/tasks/{id}/combine", b.handleCombine)
 	mux.HandleFunc("POST /api/tasks/{id}/notes", b.handleNote)
 	mux.HandleFunc("POST /api/tasks/{id}/files", b.handleAttach)
+	mux.HandleFunc("GET /api/tasks/{id}/files/{name}", b.handleFile)
 	mux.HandleFunc("POST /api/tasks/{id}/act", b.handleAct)
 	mux.HandleFunc("POST /api/tasks/{id}/ask", b.handleAsk)
 	mux.HandleFunc("POST /api/tasks/{id}/answer", b.handleAnswer)

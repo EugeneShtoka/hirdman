@@ -810,6 +810,25 @@ func TestHandleAttach(t *testing.T) {
 	if code := post("t1", map[string]string{"..": "x"}); code != 400 {
 		t.Errorf("name ..: %d, want 400", code)
 	}
+	// The page opens an attached file as plain text, scripts off; nothing outside the task's list is served.
+	mux.HandleFunc("GET /api/tasks/{id}/files/{name}", b.handleFile)
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", path, nil))
+		return rec
+	}
+	if rec := get("/api/tasks/t1/files/a.txt"); rec.Code != 200 || rec.Body.String() != "two" ||
+		rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" || rec.Header().Get("Content-Security-Policy") != "script-src 'none'" {
+		t.Errorf("a.txt: %d %q %v", rec.Code, rec.Body, rec.Header())
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/tasks/t1/files/c.txt", "/api/tasks/t1/files/..%2F..%2Fstate.json", "/api/tasks/nope/files/a.txt"} {
+		if rec := get(path); rec.Code != 404 {
+			t.Errorf("%s: %d, want 404", path, rec.Code)
+		}
+	}
 }
 
 func TestHandleDelete(t *testing.T) {
