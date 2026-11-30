@@ -445,7 +445,6 @@ func (b *Board) watchGitHub(keyRe *regexp.Regexp, every time.Duration) {
 		if err := b.pollOwn(); err != nil {
 			log.Printf("github: %v", err)
 		}
-		b.settleMerged(b.shippingChecks(), "")
 		b.fireTriggers(true)
 	}
 }
@@ -634,15 +633,7 @@ type ghPull struct {
 	Merged   bool   `json:"merged"`
 	ClosedAt string `json:"closed_at"`
 	MergedAt string `json:"merged_at"`
-	Base     struct {
-		Ref  string `json:"ref"`
-		Repo struct {
-			DefaultBranch string `json:"default_branch"`
-		} `json:"repo"`
-	} `json:"base"`
-	// Shipped is whether a merged pull request is on its repository's default branch (see ghShipped).
-	Shipped bool `json:"-"`
-	Head    struct {
+	Head     struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -706,6 +697,25 @@ func onBranch(page, branch string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// pendingTrigger is t's first trigger that has not fired yet, nil for none: a task does not close on its own while it has one.
+func pendingTrigger(t *Task) *Trigger {
+	if i := slices.IndexFunc(t.Triggers, func(tr Trigger) bool { return tr.Fired == nil }); i >= 0 {
+		return &t.Triggers[i]
+	}
+	return nil
+}
+
+// when is what fires tr, as the board shows it.
+func (tr Trigger) when() string {
+	switch {
+	case tr.At != nil:
+		return "at " + tr.At.Local().Format("2006-01-02 15:04")
+	case tr.JiraStatus != "":
+		return "Jira reaches " + tr.JiraStatus
+	}
+	return "a pull request reaches " + tr.On
 }
 
 // due says who made a trigger that needs no GitHub call due, and how: its time came, or one of the task's Jira keys
@@ -784,56 +794,8 @@ func (b *Board) fire(t *Task, tr Trigger, actor, why string) {
 	b.saveOrLog()
 }
 
-// settleCheck is a task a notification reached through a pull request it links: that pull request's page,
-// or "" for a task re-checked because it is shipping.
+// settleCheck is a task a notification reached through a pull request it links: that pull request's page.
 type settleCheck struct{ id, page string }
-
-// shippingChecks re-check each open task whose merged pull requests had not reached the default branch yet:
-// the release that carries them there notifies nobody.
-// shortcut: every poll re-reads each shipping task's pull requests and releases (a few gh calls per task); key off the default branch's ETag if that gets heavy.
-func (b *Board) shippingChecks() []settleCheck {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var checks []settleCheck
-	for _, t := range b.st.Tasks {
-		if t.Shipping && t.Status != "done" && t.Status != "dropped" {
-			checks = append(checks, settleCheck{t.ID, ""})
-		}
-	}
-	return checks
-}
-
-// pullsShipped is whether each merged pull request is on its default branch.
-func pullsShipped(pulls []ghPull) bool {
-	return !slices.ContainsFunc(pulls, func(p ghPull) bool { return p.Merged && !p.Shipped })
-}
-
-// ghShipped is whether merged p (at page) is on its default branch: merged into it, or carried there by a
-// release, a later merged pull request from p's base into the default branch. Releases are often
-// squash-merged, so p's merge commit is not an ancestor of the default branch to check.
-func ghShipped(page string, p *ghPull) (bool, error) {
-	def := p.Base.Repo.DefaultBranch
-	if p.Base.Ref == def {
-		return true, nil
-	}
-	api := ghAPIURL(page)
-	owner := strings.Split(page, "/")[3]
-	out, err := ghAPI(api[:strings.LastIndex(api, "/pulls/")] + "/pulls?state=closed&sort=updated&direction=desc&per_page=20" +
-		"&base=" + url.QueryEscape(def) + "&head=" + url.QueryEscape(owner+":"+p.Base.Ref))
-	var releases []ghPull
-	if err == nil {
-		err = json.Unmarshal(out, &releases)
-	}
-	if err != nil {
-		return false, fmt.Errorf("ghShipped: %w", err)
-	}
-	return released(p, releases), nil
-}
-
-// released is whether one of releases merged at or after p did.
-func released(p *ghPull, releases []ghPull) bool {
-	return slices.ContainsFunc(releases, func(r ghPull) bool { return r.MergedAt != "" && r.MergedAt >= p.MergedAt })
-}
 
 // pullsDone is whether every pull request is closed and one of them merged; all closed
 // unmerged (abandoned, or replaced by one the task doesn't link yet) leaves the task alone.
@@ -850,16 +812,15 @@ func pullsDone(pulls []ghPull) bool {
 
 // settleMerged moves each open task to done once pullsDone holds for the pull requests it links, when the
 // notification's own pull request closed after since: a reopened task, or one linking long-merged pull
-// requests as context, stays open through later comments on them. Merged ones count once on their default
-// branch: until then the task is shipping, re-checked each poll. A task waiting for more than their
-// review (see endsWithPulls) only gets a note. No agent runs.
+// requests as context, stays open through later comments on them. Merged into their own base counts (e.g.
+// development); following them further is a trigger's job. A task with a pending trigger, or waiting for more
+// than their review (see endsWithPulls), only gets a note. No agent runs.
 func (b *Board) settleMerged(checks []settleCheck, since string) {
 	for _, c := range checks {
 		b.mu.Lock()
 		var pages []string
-		shipping := false
 		if t := b.st.Tasks[c.id]; t != nil && t.Status != "done" && t.Status != "dropped" {
-			pages, shipping = taskPulls(t), t.Shipping
+			pages = taskPulls(t)
 		}
 		b.mu.Unlock()
 		if len(pages) == 0 {
@@ -867,14 +828,13 @@ func (b *Board) settleMerged(checks []settleCheck, since string) {
 		}
 		pulls := settlePulls(c.id, pages)
 		i := slices.Index(pages, c.page)
-		fresh := shipping || i >= 0 && pulls != nil && pulls[i].ClosedAt > since
-		if fresh && pullsDone(pulls) {
-			b.settle(c.id, pulls)
+		if i >= 0 && pulls != nil && pulls[i].ClosedAt > since && pullsDone(pulls) {
+			b.settle(c.id)
 		}
 	}
 }
 
-// settlePulls are the pull requests at pages, with Shipped set; nil unless every one was read.
+// settlePulls are the pull requests at pages; nil unless every one was read.
 func settlePulls(id string, pages []string) []ghPull {
 	pulls := make([]ghPull, len(pages))
 	for i, page := range pages {
@@ -882,9 +842,6 @@ func settlePulls(id string, pages []string) []ghPull {
 		out, err := ghAPI(ghAPIURL(page))
 		if err == nil {
 			err = json.Unmarshal(out, p)
-		}
-		if err == nil && p.Merged {
-			p.Shipped, err = ghShipped(page, p)
 		}
 		if err != nil {
 			log.Printf("github: settle %s: %v", id, err)
@@ -894,14 +851,12 @@ func settlePulls(id string, pages []string) []ghPull {
 	return pulls
 }
 
-// settle is what done pulls make of task id, if still open: shipping while a merged one is off its default
-// branch, else a note when it waits for more than them (close-on-merge), else done.
-func (b *Board) settle(id string, pulls []ghPull) {
+// settle is what done pulls make of task id, if still open: a note when a trigger is pending or it waits for
+// more than them (close-on-merge), else done.
+func (b *Board) settle(id string) {
 	var d *Decision
-	if pullsShipped(pulls) {
-		if view, ok := b.snapshot(id); ok && view.Status == "waiting" {
-			d = new(b.decide("close-on-merge", &view, ""))
-		}
+	if view, ok := b.snapshot(id); ok && view.Status == "waiting" && pendingTrigger(&view) == nil {
+		d = new(b.decide("close-on-merge", &view, ""))
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -913,15 +868,10 @@ func (b *Board) settle(id string, pulls []ghPull) {
 	switch {
 	case t == nil || t.Status == "done" || t.Status == "dropped":
 		return
-	case !pullsShipped(pulls):
-		if t.Shipping {
-			return
-		}
-		t.Shipping = true
-		p := &pulls[slices.IndexFunc(pulls, func(p ghPull) bool { return p.Merged && !p.Shipped })]
-		b.note(t, "github", "update", "Its pull requests are merged into "+p.Base.Ref+", not "+p.Base.Repo.DefaultBranch+" yet; checked again each poll")
+	case pendingTrigger(t) != nil:
+		tr := pendingTrigger(t)
+		b.note(t, "github", "update", "Its pull requests are merged or closed; kept open until its trigger fires ("+tr.when()+"), which then does: "+tr.Do)
 	case t.Status == "waiting" && (d == nil || d.Answer != "close"):
-		t.Shipping = false
 		b.note(t, "github", "update", "Its pull requests are merged or closed; still waiting for "+t.WaitingFor)
 	default:
 		b.note(t, "github", "status", t.Status+" → done: its pull requests are merged or closed")
