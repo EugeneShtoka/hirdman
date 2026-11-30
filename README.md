@@ -78,8 +78,9 @@ files the roadmap run reads; unset is `roadmap.md`, `TODO.md` and the like, `[]`
 each a `prompt`, or `builtin = "roadmap"`; unset is the roadmap run, `[]` no brief; a prompt's `agent` overrides the
 area's `use.headless`), `mcp`, `feeds`, `briefEvery`, `issueUrl`, `prUrl`, `use` (the area's own `[use]` picks).
 
-Agents are `[agents.<name>]` entries of `kind = "claude-code"` (Claude Code, the only kind yet) with a `command` (default
-`claude`) and a `model` (its `--model`). `[use]` picks one per job: `session` (the sessions the buttons open: code
+Agents are `[agents.<name>]` entries of `kind = "claude-code"` (Claude Code) with a `command` (default
+`claude`) and a `model` (its `--model`), or of `kind = "system-one"`, a System One decision model such as TypeSafe's
+[Jev](https://docs.typesafe.ai/models), which only answers the decisions' `model` tier (see the end of this section). `[use]` picks one per job: `session` (the sessions the buttons open: code
 investigation and implementation), `headless` (brief runs, a new task's prep, a Jira update's refresh of its task, the
 triage of an untracked ticket) and `decide` (the light headless jobs: the decisions' `model` tier, the Jira check of a
 closed task). Built in,
@@ -112,6 +113,21 @@ update-needs-agent = { by = ["model", "agent"] } # a Jira feed line on a tracked
 close-on-merge = { by = ["parse", "model"] }     # merged pull requests: done, or still waiting for more than them
 triage = { by = ["model", "agent"] }             # an untracked ticket in a feed: dropped, or the agent looks it up in Jira
 ```
+
+To have Jev decide instead of Haiku (a closed task's Jira check, which needs tools, stays on Haiku), put an API key from
+the [TypeSafe console](https://console.typesafe.ai/keys) in `TYPESAFE_API_KEY` and:
+
+```toml
+[agents.jev]
+kind = "system-one"
+model = "jev-latest"              # the default; or a version such as "jev-1.14.0"
+# url = "https://api.typesafe.ai" # the default; POST {url}/v1/systemone
+
+[use]
+decide = "jev"
+```
+
+Each question goes to it as one `choice` over its answers, and a choice below 0.7 confidence counts as unsure.
 
 `[mcp.<name>]` is an MCP server: a stdio `command` (with `args`), or an HTTP `url`. An area's `mcp` lists the servers its
 agents (sessions, Jira updates, triage, its brief runs) get, and only those (`--mcp-config` with `--strict-mcp-config`);

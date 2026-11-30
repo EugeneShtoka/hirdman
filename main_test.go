@@ -1641,6 +1641,8 @@ func TestAgentFor(t *testing.T) {
 		{Areas: []Area{{ID: "w", Dir: "/", Use: Use{Decide: "nope"}}}},
 		{Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "nope"}}}}},
 		{Agents: map[string]Agent{"x": {Kind: "cli"}}},
+		{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Use: Use{Headless: "jev"}},
+		{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "jev"}}}}},
 	} {
 		if _, err := b.checkConfig(&c); err == nil {
 			t.Errorf("checkConfig(%+v) took it", c)
@@ -1648,6 +1650,59 @@ func TestAgentFor(t *testing.T) {
 	}
 	if _, err := b.checkConfig(&Config{Agents: map[string]Agent{"fast": fast}, Use: Use{Session: "fast", Decide: "opus"}}); err != nil {
 		t.Errorf("checkConfig refused known agents: %v", err)
+	}
+	if _, err := b.checkConfig(&Config{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Use: Use{Decide: "jev"}}); err != nil {
+		t.Errorf("checkConfig refused a system-one decide agent: %v", err)
+	}
+}
+
+// A system-one decide agent gets the question as a choice over its options, and is taken only when sure; a failing or
+// keyless one passes the decision on.
+func TestDecideSystemOne(t *testing.T) {
+	var got map[string]any
+	reply := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		got = nil
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		if reply == "" {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer srv.Close()
+	t.Setenv("TYPESAFE_API_KEY", "k")
+	b := &Board{conf: Config{Agents: map[string]Agent{"jev": {Kind: "system-one", URL: srv.URL + "/"}}, Use: Use{Decide: "jev"}}}
+	waiting := &Task{ID: "a", Status: "waiting", WaitingFor: "deploy to prod"}
+	answer := func(choice string, conf float64) string {
+		return fmt.Sprintf(`{"model":"jev-1.14.0","answers":{"q":{"type":"choice","choice":%q,"confidence":%v,"probabilities":{%q:0.9}}}}`, choice, conf, choice)
+	}
+	for _, c := range []struct {
+		name, reply, answer, tier string
+	}{
+		{"sure", answer("note", 0.8), "note", "model"},
+		{"unsure", answer("note", 0.5), "agent", "agent"},
+		{"down", "", "agent", "agent"},
+	} {
+		reply = c.reply
+		if d := b.decide("update-needs-agent", waiting, "BE-1 moved"); d.Answer != c.answer || d.Tier != c.tier {
+			t.Errorf("%s: decide = %+v, want %s by %s", c.name, d, c.answer, c.tier)
+		}
+	}
+	q, _ := got["questions"].(map[string]any)["q"].(map[string]any)
+	state, _ := got["state"].(map[string]any)
+	if got["model"] != "jev-latest" || q["type"] != "choice" || !reflect.DeepEqual(q["criteria"], map[string]any{"note": nil, "agent": nil}) ||
+		state["context"] != "BE-1 moved" {
+		t.Errorf("request = %v", got)
+	}
+	t.Setenv("TYPESAFE_API_KEY", "")
+	reply = answer("note", 1)
+	if d := b.decide("update-needs-agent", waiting, "BE-1 moved"); d.Tier != "agent" || !strings.Contains(d.Why, "no API key") {
+		t.Errorf("keyless: decide = %+v, want it passed on", d)
 	}
 }
 

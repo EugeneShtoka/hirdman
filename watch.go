@@ -1032,6 +1032,9 @@ func (b *Board) askModel(qu *question, t *Task, context string) (answer, why str
 	if err != nil {
 		return "", "", fmt.Errorf("askModel: %w", err)
 	}
+	if ag := b.agentFor("decide", t.Area, ""); ag.Kind == "system-one" {
+		return askSystemOne(&ag, qu, task, context)
+	}
 	opts, _ := json.Marshal(qu.opts) //nolint:errchkjson // strings only
 	prompt := fmt.Sprintf(`You answer one question about a task on Eugene's Hirdman board, a task board.
 
@@ -1061,6 +1064,68 @@ Reply with only a JSON object: {"answer": one of %s, or "unsure", "why": "<one s
 		return "", fmt.Sprintf("%s (confidence %.2f)", a.Why, a.Confidence), nil
 	}
 	return a.Answer, a.Why, nil
+}
+
+// askSystemOne puts qu to System One model ag as one choice question over the task (JSON) and line, the context: its
+// choice, or "" when its confidence is under sure.
+func askSystemOne(ag *Agent, qu *question, task []byte, line string) (answer, why string, err error) {
+	criteria := map[string]*string{}
+	for _, o := range qu.opts {
+		criteria[o] = nil // qu.ask says what each means
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": cmp.Or(ag.Model, "jev-latest"),
+		"state": map[string]any{"task": json.RawMessage(task), "context": cmp.Or(line, "none")},
+		"questions": map[string]any{"q": map[string]any{"type": "choice", "instructions": "About the task on Eugene's Hirdman board, a task board: " + qu.ask,
+			"criteria": criteria}},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("askSystemOne: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(cmp.Or(ag.URL, "https://api.typesafe.ai"), "/")+"/v1/systemone", bytes.NewReader(body))
+	if err != nil {
+		return "", "", fmt.Errorf("askSystemOne: %w", err)
+	}
+	key := os.Getenv("TYPESAFE_API_KEY")
+	if key == "" {
+		return "", "", errors.New("askSystemOne: no API key in TYPESAFE_API_KEY")
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("askSystemOne: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", fmt.Errorf("askSystemOne: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("askSystemOne: %s: %s", resp.Status, data)
+	}
+	var r struct {
+		Model   string `json:"model"`
+		Answers map[string]struct {
+			Choice        string             `json:"choice"`
+			Confidence    float64            `json:"confidence"`
+			Probabilities map[string]float64 `json:"probabilities"`
+		} `json:"answers"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return "", "", fmt.Errorf("askSystemOne: %w", err)
+	}
+	a, ok := r.Answers["q"]
+	if !ok {
+		return "", "", fmt.Errorf("askSystemOne: no answer in %s", data)
+	}
+	why = fmt.Sprintf("%s: p(%s) %.2f, confidence %.2f", r.Model, a.Choice, a.Probabilities[a.Choice], a.Confidence)
+	if a.Confidence < sure {
+		return "", why, nil
+	}
+	return a.Choice, why, nil
 }
 
 // snapshot is a copy of task id that decide can read without mu.
@@ -1103,7 +1168,11 @@ func (b *Board) doneNow(t *Task) {
 		if dir, err := b.dirFor(t); err != nil {
 			b.note(t, "board", "qa", "No Jira check: "+err.Error())
 		} else {
-			go b.checkJira(b.agentFor("decide", t.Area, ""), t.ID, t.Title, dir, t.Jira, b.mcpFor(t.Area, false))
+			ag := b.agentFor("decide", t.Area, "")
+			if ag.Kind == "system-one" { // it has no tools to read Jira with
+				ag = defaultAgents[defaultUse.Decide]
+			}
+			go b.checkJira(ag, t.ID, t.Title, dir, t.Jira, b.mcpFor(t.Area, false))
 		}
 	}
 	pages := taskPulls(t)

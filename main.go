@@ -275,12 +275,15 @@ func (b *Board) mcpFor(area string, session bool) []string {
 	return b.mcpFlags(names, session)
 }
 
-// Agent is one [agents.<name>]: kind "claude-code", the only kind yet, is Claude Code, run as Command (empty is claude) on
-// Model (its --model; empty is its own default).
+// Agent is one [agents.<name>]: kind "claude-code" is Claude Code, run as Command (empty is claude) on Model (its --model;
+// empty is its own default). Kind "system-one" is a System One decision model such as TypeSafe's Jev, answering the
+// decisions' model tier only (use.decide): Model (empty is jev-latest) at URL (empty is https://api.typesafe.ai), with
+// the API key in env var TYPESAFE_API_KEY; see askSystemOne.
 type Agent struct {
 	Kind    string `toml:"kind"`
 	Command string `toml:"command,omitempty"`
 	Model   string `toml:"model,omitempty"`
+	URL     string `toml:"url,omitempty"`
 }
 
 // argv is a's command line for a job's flags.
@@ -2462,11 +2465,6 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 			return nil, fmt.Errorf("hosts.%s: needs spawn, alive, send and kill", name)
 		}
 	}
-	for name, a := range c.Agents {
-		if a.Kind != "claude-code" {
-			return nil, fmt.Errorf("agents.%s: kind %q, want claude-code", name, a.Kind)
-		}
-	}
 	unknown := func(name string) bool {
 		_, ok := c.Agents[name]
 		_, def := defaultAgents[name]
@@ -2487,6 +2485,9 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 			}
 		}
 	}
+	if err := checkAgents(c, uses); err != nil {
+		return nil, err
+	}
 	if err := checkDecisions(c); err != nil {
 		return nil, err
 	}
@@ -2495,6 +2496,24 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 		return nil, err
 	}
 	return areas, checkMCP(c, areas)
+}
+
+// checkAgents refuses an agent of a kind there is none of, and a system-one agent anywhere but use.decide: it has no
+// tools to work with.
+func checkAgents(c *Config, uses map[string]Use) error {
+	for name, a := range c.Agents {
+		if a.Kind != "claude-code" && a.Kind != "system-one" {
+			return fmt.Errorf("agents.%s: kind %q, want claude-code or system-one", name, a.Kind)
+		}
+	}
+	for where, u := range uses {
+		for _, name := range []string{u.Session, u.Headless} {
+			if c.Agents[name].Kind == "system-one" {
+				return fmt.Errorf("%s: agent %q is a system-one model, it only decides", where, name)
+			}
+		}
+	}
+	return nil
 }
 
 // checkDecisions refuses a [decisions] question or tier there is none of, and the agent tier for a question no agent takes.
