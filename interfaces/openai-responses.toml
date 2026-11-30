@@ -1,0 +1,8 @@
+# OpenAI Responses: OpenAI's newer API, which some proxies and local servers also speak.
+url = "https://api.openai.com/v1/responses"
+headers = { Authorization = "Bearer {key}" }
+
+[decide]
+body = '{"model": {model}, "input": {prompt}}'
+# A reasoning model puts a reasoning item before the message.
+text = "output[type=message].content[type=output_text].text"

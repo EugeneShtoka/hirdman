@@ -1618,8 +1618,12 @@ func TestPollFeed(t *testing.T) {
 // add to and override the built-in ones, and a name in no [agents], or another kind, is refused.
 func TestAgentFor(t *testing.T) {
 	fast := Agent{Kind: "claude-code", Model: "sonnet"}
+	ifaces, err := loadInterfaces("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := &Board{conf: Config{Agents: map[string]Agent{"fast": fast}, Use: Use{Decide: "opus"}},
-		areas: []Area{{ID: "w", Use: Use{Session: "fast"}}}}
+		areas: []Area{{ID: "w", Use: Use{Session: "fast"}}}, ifaces: ifaces}
 	for _, c := range []struct {
 		job, area, run string
 		want           Agent
@@ -1641,8 +1645,10 @@ func TestAgentFor(t *testing.T) {
 		{Areas: []Area{{ID: "w", Dir: "/", Use: Use{Decide: "nope"}}}},
 		{Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "nope"}}}}},
 		{Agents: map[string]Agent{"x": {Kind: "cli"}}},
-		{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Use: Use{Headless: "jev"}},
-		{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "jev"}}}}},
+		{Agents: map[string]Agent{"m": {Interface: "nope"}}},
+		{Agents: map[string]Agent{"m": {Kind: "claude-code", Interface: "openai-chat"}}},
+		{Agents: map[string]Agent{"m": {Interface: "openai-chat"}}, Use: Use{Headless: "m"}},
+		{Agents: map[string]Agent{"m": {Interface: "openai-chat"}}, Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "m"}}}}},
 	} {
 		if _, err := b.checkConfig(&c); err == nil {
 			t.Errorf("checkConfig(%+v) took it", c)
@@ -1651,19 +1657,80 @@ func TestAgentFor(t *testing.T) {
 	if _, err := b.checkConfig(&Config{Agents: map[string]Agent{"fast": fast}, Use: Use{Session: "fast", Decide: "opus"}}); err != nil {
 		t.Errorf("checkConfig refused known agents: %v", err)
 	}
-	if _, err := b.checkConfig(&Config{Agents: map[string]Agent{"jev": {Kind: "system-one"}}, Use: Use{Decide: "jev"}}); err != nil {
-		t.Errorf("checkConfig refused a system-one decide agent: %v", err)
+	if _, err := b.checkConfig(&Config{Agents: map[string]Agent{"m": {Interface: "openai-chat", Model: "gpt"}}, Use: Use{Decide: "m"}}); err != nil {
+		t.Errorf("checkConfig refused a decide agent on an interface: %v", err)
 	}
 }
 
-// A system-one decide agent gets the question as a choice over its options, and is taken only when sure; a failing or
-// keyless one passes the decision on.
-func TestDecideSystemOne(t *testing.T) {
+// The built-in interfaces load; a user's goes over the built-in protocol it names, and a bad one is refused.
+func TestLoadInterfaces(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".toml"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("defapi", `protocol = "openai-chat"`+"\n"+`url = "https://api.defapi.org/api/v1/chat/completions"`)
+	ifaces, err := loadInterfaces(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"openai-chat", "openai-responses", "anthropic-messages"} {
+		if i := ifaces[name]; !i.keyed() || i.Decide.Text == "" {
+			t.Errorf("built-in %s = %+v", name, i)
+		}
+	}
+	if d := ifaces["defapi"]; d.URL != "https://api.defapi.org/api/v1/chat/completions" || d.Decide != ifaces["openai-chat"].Decide || !d.keyed() {
+		t.Errorf("defapi = %+v, want openai-chat at its own url", d)
+	}
+	for _, bad := range []string{`protocol = "defapi"`, `url = "x"` + "\nbodyy = 1", `url = "x"`} {
+		write("bad", bad)
+		if _, err := loadInterfaces(dir); err == nil {
+			t.Errorf("loadInterfaces took %q", bad)
+		}
+	}
+}
+
+func TestJSONPath(t *testing.T) {
+	var v any
+	if err := json.Unmarshal([]byte(`{"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"hi"}]}],
+		"choices":[{"message":{"content":"a"}},{"message":{"content":"b"}}],"n":{"x":0.5}}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]any{"output[type=message].content[type=output_text].text": "hi", "choices[0].message.content": "a",
+		"choices[-1].message.content": "b", "n.x": 0.5} {
+		if got, err := jsonPath(v, path); err != nil || got != want {
+			t.Errorf("jsonPath(%q) = %v, %v; want %v", path, got, err, want)
+		}
+	}
+	for _, path := range []string{"output[type=none].text", "choices[2]", "n.y", "n[x", "choices.message"} {
+		if got, err := jsonPath(v, path); err == nil {
+			t.Errorf("jsonPath(%q) = %v, want an error", path, got)
+		}
+	}
+}
+
+// fakeKeyring puts a secret-tool on PATH whose lookup answers key, "" being none.
+func fakeKeyring(t *testing.T, key string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n[ -n '" + key + "' ] || exit 1\nprintf %s '" + key + "'\n"
+	if err := os.WriteFile(filepath.Join(dir, "secret-tool"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// A decide agent on an interface gets the body its template makes, with the key from the keyring, and is taken only when
+// sure: by a direct answer and its confidence, or by the JSON answer in its text reply. A failing or keyless one passes
+// the decision on.
+func TestDecideInterface(t *testing.T) {
 	var got map[string]any
 	reply := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer k" {
-			http.Error(w, "bad request", http.StatusBadRequest)
+		if r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		got = nil
@@ -1675,34 +1742,98 @@ func TestDecideSystemOne(t *testing.T) {
 		_, _ = io.WriteString(w, reply)
 	}))
 	defer srv.Close()
-	t.Setenv("TYPESAFE_API_KEY", "k")
-	b := &Board{conf: Config{Agents: map[string]Agent{"jev": {Kind: "system-one", URL: srv.URL + "/"}}, Use: Use{Decide: "jev"}}}
+	fakeKeyring(t, "k")
+	dir := t.TempDir()
+	jev := `url = "` + srv.URL + `"
+headers = { Authorization = "Bearer {key}" }
+[decide]
+body = '{"model": {model}, "state": {"task": {task}, "context": {context}}, "questions": {"q": {"type": "choice", "instructions": {question}, "criteria": {criteria}}}}'
+answer = "answers.q.choice"
+confidence = "answers.q.confidence"`
+	if err := os.WriteFile(filepath.Join(dir, "typesafe.toml"), []byte(jev), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chat := `protocol = "openai-chat"` + "\n" + `url = "` + srv.URL + `"`
+	if err := os.WriteFile(filepath.Join(dir, "chat.toml"), []byte(chat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ifaces, err := loadInterfaces(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Board{ifaces: ifaces}
 	waiting := &Task{ID: "a", Status: "waiting", WaitingFor: "deploy to prod"}
-	answer := func(choice string, conf float64) string {
-		return fmt.Sprintf(`{"model":"jev-1.14.0","answers":{"q":{"type":"choice","choice":%q,"confidence":%v,"probabilities":{%q:0.9}}}}`, choice, conf, choice)
+	direct := func(choice string, conf float64) string {
+		return fmt.Sprintf(`{"answers":{"q":{"type":"choice","choice":%q,"confidence":%v}}}`, choice, conf)
+	}
+	text := func(answer string) string {
+		js, _ := json.Marshal(answer) //nolint:errchkjson // a string
+		return `{"choices":[{"message":{"content":` + string(js) + `}}]}`
 	}
 	for _, c := range []struct {
-		name, reply, answer, tier string
+		name, iface, reply, answer, tier string
 	}{
-		{"sure", answer("note", 0.8), "note", "model"},
-		{"unsure", answer("note", 0.5), "agent", "agent"},
-		{"down", "", "agent", "agent"},
+		{"direct, sure", "typesafe", direct("note", 0.8), "note", "model"},
+		{"direct, unsure", "typesafe", direct("note", 0.5), "agent", "agent"},
+		{"text, sure", "chat", text("```json\n{\"answer\":\"note\",\"why\":\"bot\",\"confidence\":0.9}\n```"), "note", "model"},
+		{"text, unsure", "chat", text(`{"answer":"note","why":"?","confidence":0.2}`), "agent", "agent"},
+		{"down", "typesafe", "", "agent", "agent"},
 	} {
 		reply = c.reply
+		b.conf = Config{Agents: map[string]Agent{"m": {Interface: c.iface, Model: "m1"}}, Use: Use{Decide: "m"}}
 		if d := b.decide("update-needs-agent", waiting, "BE-1 moved"); d.Answer != c.answer || d.Tier != c.tier {
 			t.Errorf("%s: decide = %+v, want %s by %s", c.name, d, c.answer, c.tier)
 		}
+		if c.iface != "chat" {
+			continue
+		}
+		msgs, _ := got["messages"].([]any)
+		if msg, _ := slices.Concat(msgs, []any{nil})[0].(map[string]any); got["model"] != "m1" || !strings.Contains(fmt.Sprint(msg["content"]), "Context: BE-1 moved") {
+			t.Errorf("%s: chat request = %v", c.name, got)
+		}
 	}
+	reply = direct("note", 1)
+	b.conf = Config{Agents: map[string]Agent{"m": {Interface: "typesafe", Model: "jev-latest"}}, Use: Use{Decide: "m"}}
+	b.decide("update-needs-agent", waiting, "BE-1 moved")
 	q, _ := got["questions"].(map[string]any)["q"].(map[string]any)
 	state, _ := got["state"].(map[string]any)
-	if got["model"] != "jev-latest" || q["type"] != "choice" || !reflect.DeepEqual(q["criteria"], map[string]any{"note": nil, "agent": nil}) ||
-		state["context"] != "BE-1 moved" {
-		t.Errorf("request = %v", got)
+	if task, _ := state["task"].(map[string]any); q["type"] != "choice" || !reflect.DeepEqual(q["criteria"], map[string]any{"note": nil, "agent": nil}) ||
+		state["context"] != "BE-1 moved" || task["waitingFor"] != "deploy to prod" {
+		t.Errorf("direct request = %v", got)
 	}
-	t.Setenv("TYPESAFE_API_KEY", "")
-	reply = answer("note", 1)
-	if d := b.decide("update-needs-agent", waiting, "BE-1 moved"); d.Tier != "agent" || !strings.Contains(d.Why, "no API key") {
+	fakeKeyring(t, "")
+	if d := b.decide("update-needs-agent", waiting, "BE-1 moved"); d.Tier != "agent" || !strings.Contains(d.Why, "no key for typesafe") {
 		t.Errorf("keyless: decide = %+v, want it passed on", d)
+	}
+}
+
+// A key sent for an interface that takes one goes to the keyring on stdin; any other is refused.
+func TestHandleKey(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + dir + "/args\ncat > " + dir + "/stdin\n"
+	if err := os.WriteFile(filepath.Join(dir, "secret-tool"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	ifaces, err := loadInterfaces("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := (&Board{ifaces: ifaces}).routes()
+	for _, c := range []struct {
+		name, body string
+		code       int
+	}{{"openai-chat", `{"key":" sk-1 "}`, 204}, {"nope", `{"key":"x"}`, 404}, {"openai-chat", `{"key":""}`, 400}} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "PUT", "/api/keys/"+c.name, strings.NewReader(c.body)))
+		if rec.Code != c.code {
+			t.Errorf("PUT %s %s = %d, want %d", c.name, c.body, rec.Code, c.code)
+		}
+	}
+	args, _ := os.ReadFile(filepath.Join(dir, "args"))
+	stdin, _ := os.ReadFile(filepath.Join(dir, "stdin"))
+	if string(stdin) != "sk-1" || !strings.Contains(string(args), "store\n--label\nhirdman: openai-chat\nservice\nhirdman\nprovider\nopenai-chat\n") {
+		t.Errorf("secret-tool got args %q, stdin %q", args, stdin)
 	}
 }
 
