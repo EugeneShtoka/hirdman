@@ -261,13 +261,23 @@ const cfg = () => state.config || {};
 const bases = (area) => { const a = (cfg().areas || []).find((x) => x.id === area) || {}; return { issue: esc(a.issueUrl ?? cfg().issue ?? ""), pr: esc(a.prUrl ?? cfg().pr ?? "") }; };
 const refs = (s, { issue, pr }) => esc(s)
   .replace(/\b([A-Z][A-Z0-9]+-\d+)\b/g, (m) => issue ? `<a href="${issue}${m}" target="_blank" rel="noopener"><code class="ref">${m}</code></a>` : `<code class="ref">${m}</code>`)
-  .replace(/(^|[\s(*])#(\d{3,5})\b/g, (m, pre, n) => pr ? `${pre}<a href="${pr}${n}" target="_blank" rel="noopener"><code class="ref">#${n}</code></a>` : m)
-  .replace(/(^|\s)(https?:\/\/[^\s<]*[^\s<.,:!?)])/g,'$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-// The markdown the brief writes: `code` and [text](url) are cut out before refs links keys and URLs, **bold** last.
-// Keys and #numbers link with the bases of the area the text belongs to.
-const linkify = (s, area) => String(s ?? "").split(/(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/)
+  .replace(/(^|[\s(*])#(\d{3,5})\b/g, (m, pre, n) => pr ? `${pre}<a href="${pr}${n}" target="_blank" rel="noopener"><code class="ref">#${n}</code></a>` : m);
+// A URL shows short: a GitHub PR or issue as repo#N, a commit as repo@sha, a Jira issue as its key, a Confluence page as its title, else host and path cut at 40.
+const shortUrl = (u) => { try {
+  const x = new URL(u), p = x.pathname.split("/").filter(Boolean), host = x.hostname.replace(/^www\./, ""), jira = host.endsWith(".atlassian.net");
+  if (host === "github.com" && /^(pull|issues)$/.test(p[2]) && p[3]) return `${p[1]}#${p[3]}`;
+  if (host === "github.com" && p[2] === "commit" && p[3]) return `${p[1]}@${p[3].slice(0, 7)}`;
+  if (jira && (x.searchParams.get("selectedIssue") || p[0] === "browse" && p[1])) return x.searchParams.get("selectedIssue") || p[1];
+  if (jira && p[0] === "wiki" && p[3] === "pages" && p[5]) return decodeURIComponent(p[5].replace(/\+/g, " "));
+  const s = (host + x.pathname).replace(/\/$/, "");
+  return s.length > 40 ? s.slice(0, 39) + "…" : s;
+} catch { return u; } };
+// The markdown the brief writes: `code`, [text](url) and bare URLs are cut out before refs links keys, so a key inside a URL stays in it; **bold** last.
+// Keys and #numbers link with the bases of the area the text belongs to; a bare URL shows short, the whole of it on hover.
+const linkify = (s, area) => String(s ?? "").split(/(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"]*[^\s<>".,:;!?)\]'*])/)
   .map((p, i) => i % 2 === 0 ? refs(p, bases(area)) : p[0] === "`" ? `<code>${esc(p.slice(1, -1))}</code>`
-    : p.replace(/^\[(.+)\]\((.+)\)$/, (m, t, u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`))
+    : p[0] === "[" ? p.replace(/^\[(.+)\]\((.+)\)$/, (m, t, u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`)
+    : `<a href="${esc(p)}" title="${esc(p)}" target="_blank" rel="noopener">${esc(shortUrl(p))}</a>`)
   .join("").replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
 let state = { brief: {}, tasks: [] }, pend = [], openId = null, today = ymd(new Date()), poll;
 // Set a node's markup only when it changed, so a data update leaves untouched nodes (focus, selection, a drag in progress) alone.
@@ -318,7 +328,10 @@ const visible = (t) => found(t) && Object.entries(hide).every(([dim, off]) => {
 });
 const carried = (t) => t.since ? Math.round((new Date(today) - new Date(t.since)) / 864e5) : 0;
 
-function pills(t) {
+// The board's cards are buttons, so their text stays plain; the open task's links work (link).
+function pills(t, link) {
+  // The open task's session pill opens it on claude.ai/code, where the Claude app takes the link on a phone.
+  const session = (pill) => link && t.job.remote ? `<a href="https://claude.ai/code/${esc(t.job.remote)}" target="_blank" rel="noopener" title="Open the session on claude.ai/code">${pill}</a>` : pill;
   const [gl, gc] = GROUP[t.group] || [t.group || "", ""], out = [];
   if (t.area && t.area !== "work") out.push(`<span class="pill">${esc(areaName(t.area))}</span>`);
   for (const g of t.tags || []) out.push(`<span class="pill tag">${esc(g)}</span>`);
@@ -326,14 +339,15 @@ function pills(t) {
   if (t.urgency && t.urgency !== "medium") out.push(`<span class="pill ${t.urgency === "high" ? "crit" : ""}">urgency ${esc(t.urgency)}</span>`);
   if (t.importance && t.importance !== "medium") out.push(`<span class="pill ${t.importance === "high" ? "warn" : ""}">importance ${esc(t.importance)}</span>`);
   if (t.job && t.job.question) out.push(`<span class="pill warn">Agent asks</span>`);
-  if (running(t)) out.push(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`);
-  else if (t.job && t.job.pane) out.push(`<span class="pill">session open</span>`);
+  if (running(t)) out.push(session(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`));
+  else if (t.job && t.job.pane) out.push(session(`<span class="pill">session open</span>`));
   else if (t.job && t.job.status === "failed") out.push(`<span class="pill crit">${esc(t.job.action)} failed</span>`);
   for (const k of t.jira || []) if ((t.jiraStatus || {})[k]) out.push(`<span class="pill">${esc(k)} ${esc(t.jiraStatus[k])}</span>`);
   if (preQa(t).length) out.push(`<span class="pill warn">Jira not in QA</span>`);
   if (closed(t)) out.push(`<span class="pill ${t.status === "done" ? "ok" : ""}">${t.status}${t.doneAt ? " " + (closedToday(t) ? "" : dm(t.doneAt) + " ") + hm(t.doneAt) : ""}</span>`);
   else if (carried(t) > 0) out.push(`<span class="pill ${carried(t) >= 3 ? "crit" : ""}">carried ${carried(t)}d</span>`);
-  if (t.who || t.waitingFor) out.push(`<span>${esc([t.who, t.waitingFor].filter(Boolean).join(": "))}</span>`);
+  const w = linkify([t.who, t.waitingFor].filter(Boolean).join(": "), t.area);
+  if (w) out.push(`<span>${link ? w : w.replace(/<[^>]*>/g, "")}</span>`);
   return out.join("");
 }
 
@@ -423,11 +437,11 @@ function renderDialog(fresh) {
   const refs = [...(t.jira || []).map((k) => `<span><a href="${bases(t.area).issue}${esc(k)}" target="_blank" rel="noopener"><code class="ref">${esc(k)}</code></a> <span class="pill ${late.includes(k) ? "warn" : js[k] === "Done" ? "ok" : ""}">${esc(js[k] || "status unknown")}</span></span>`),
     ...(t.messages || []).map(messageLink),
     ...(t.thread && t.thread.room ? [kithLink(t.thread.reply_to ? "reply goes here" : "reply room", t.thread.room, t.thread.reply_to)] : []),
-    ...(t.links || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || l.url)} ↗</a>`),
+    ...(t.links || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || shortUrl(l.url))} ↗</a>`),
     // An attached file opens in a new tab: the browser shows an image, text or PDF, and downloads the rest.
     ...(t.files || []).map((f) => f.split("/").pop()).map((n) => `<a href="api/tasks/${encodeURIComponent(t.id)}/files/${encodeURIComponent(n)}" target="_blank" rel="noopener">📎 ${esc(n)} ↗</a>`)];
   put($("dlg-title"), esc(t.title));
-  put($("d-meta"), `${pills(t)}${t.since ? `<span>since ${dm(t.since)}</span>` : ""}`);
+  put($("d-meta"), `${pills(t, true)}${t.since ? `<span>since ${dm(t.since)}</span>` : ""}`);
   put($("d-story"), `${t.summary ? `<div class="story">${linkify(t.summary, t.area)}</div>` : `<div class="hint">No story recorded yet. The agent can fill it in.</div>`}
     ${refs.length ? `<div class="refs">${refs.join("")}</div>` : ""}`);
   const q = t.job && t.job.question;

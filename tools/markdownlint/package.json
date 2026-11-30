@@ -3,7 +3,7 @@
   "private": true,
   "description": "The markdownlint-cli2 that CI and make docs-check both run (npm ci against the lock).",
   "dependencies": {
-    "markdownlint-cli2": "0.24.1"
+    "markdownlint-cli2": "0.24.2"
   },
   "overrides": {
     "katex": "0.19.1",

@@ -376,8 +376,9 @@ func TestSpawnSessionTerminal(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// Its questions, API errors and exits go to the board: the hooks post them to the task, its id escaped out of the shell quotes.
-	session := `[{"hooks":[{"command":"curl -s -X POST 'http://board/api/tasks/t%271/session' -H 'Content-Type: application/json' --data-binary @-","type":"command"}]}]`
+	// Its questions, API errors and exits go to the board: the hooks post them to the task, its id escaped out of the shell quotes,
+	// and with them its remote-control id.
+	session := `[{"hooks":[{"command":"curl -s -X POST 'http://board/api/tasks/t%271/session' -H 'Content-Type: application/json' --data-binary @- -H \"Hirdman-Remote: $CLAUDE_CODE_BRIDGE_SESSION_ID\"","type":"command"}]}]`
 	settings := `{"hooks":{"PreToolUse":[{"hooks":[{"command":"curl -s -X POST 'http://board/api/tasks/t%271/ask' -H 'Content-Type: application/json' --data-binary @-","timeout":86400,"type":"command"}],"matcher":"AskUserQuestion"}],` +
 		`"SessionEnd":` + session + `,"Stop":` + session + `,"StopFailure":` + session + `}}`
 	want := dir + "\nzsh\n-lic\nexec \"$0\" \"$@\"\nclaude\n--permission-mode\nauto\n--remote-control\ns1\n-n\ns1\n--settings\n" + settings + "\n--model\nopus\n--session-id\nu1\ndo it\n"
@@ -686,13 +687,16 @@ func TestSessionHook(t *testing.T) {
 		"t2": {ID: "t2", Job: &Job{Action: "act", Status: "running", Session: "t2-act", Pane: "8"}},
 	}
 	mux := b.routes()
-	hook := func(id, body string) {
+	hookAs := func(id, remote, body string) {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/tasks/"+id+"/session", strings.NewReader(body)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/tasks/"+id+"/session", strings.NewReader(body))
+		req.Header.Set("Hirdman-Remote", remote)
+		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNoContent {
 			t.Errorf("hook %s: %d", body, rec.Code)
 		}
 	}
+	hook := func(id, body string) { hookAs(id, "", body) }
 	calls := func() string {
 		b.mu.Lock() // continueSession writes under it
 		defer b.mu.Unlock()
@@ -704,6 +708,16 @@ func TestSessionHook(t *testing.T) {
 		defer b.mu.Unlock()
 		h := b.st.Tasks[id].History
 		return h[len(h)-1].Text
+	}
+
+	// Its remote-control id is kept for the page's link, a stray one never.
+	hookAs("t1", "session_01Abc", `{"hook_event_name":"Stop"}`)
+	hookAs("t1", `session_1"><script>`, `{"hook_event_name":"Stop"}`)
+	if got := b.st.Tasks["t1"].Job.Remote; got != "session_01Abc" {
+		t.Errorf("remote %q, want session_01Abc", got)
+	}
+	if st, err := os.ReadFile(b.path); err != nil || !strings.Contains(string(st), `"remote": "session_01Abc"`) {
+		t.Errorf("remote not saved: %v", err)
 	}
 
 	// A turn that ends before the report shows on the board.
