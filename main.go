@@ -113,7 +113,6 @@ type Task struct {
 	Jira       []string            `json:"jira,omitempty"`
 	JiraStatus map[string]string   `json:"jiraStatus,omitempty"` // key -> Jira status name, written by the brief
 	Links      []map[string]string `json:"links,omitempty"`      // {label, url}
-	Shipping   bool                `json:"shipping,omitempty"`   // its merged pull requests are not on the default branch yet; each GitHub poll re-checks it
 	Thread     map[string]string   `json:"thread,omitempty"`     // where a reply goes: {room, reply_to, thread}
 	Messages   []map[string]string `json:"messages,omitempty"`   // the story's messages: {label, room, event, url}, opened at url, else in kith
 	Files      []string            `json:"files,omitempty"`      // Eugene's attachments: absolute paths under files/<id> next to the state file
@@ -645,7 +644,6 @@ func (b *Board) handleLog(w http.ResponseWriter, r *http.Request) {
 func setStatus(t *Task, status string) {
 	t.Status = status
 	if status == "done" || status == "dropped" {
-		t.Shipping = false
 		if t.DoneAt == nil {
 			now := time.Now()
 			t.DoneAt = &now
@@ -1036,7 +1034,6 @@ func (b *Board) combine(keep, gone *Task) error {
 	if keep.Thread == nil {
 		keep.Thread = gone.Thread
 	}
-	keep.Shipping = keep.Shipping || gone.Shipping
 	b.note(keep, "eugene", "combine", fmt.Sprintf("Combined with “%s” (%s), which is removed.", gone.Title, gone.ID))
 	return nil
 }
@@ -1441,7 +1438,7 @@ func (b *Board) prompt(t *Task, req actRequest) (string, error) {
 	}
 	fmt.Fprintf(&sb, "\nWhat to do: %s\n\nKeep the board current while you work (JSON body, fields merge):\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"status\":\"waiting\",\"waitingFor\":\"PR review\"}'   # todo|doing|waiting|done|dropped; waitingFor: what who owes; start it with \"PR review\" when that is all, and the merge closes the task\n"+
-		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"triggers\":[{\"on\":\"main\",\"do\":\"...\"}]}'   # work left for after the merge: a session starts on the task to do it once a pull request it links reaches that branch (or \"at\": an RFC 3339 time, or \"jiraStatus\"); this replaces task.triggers, so keep the ones it has\n"+
+		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"triggers\":[{\"on\":\"main\",\"do\":\"...\"}]}'   # work left for after the merge: a session starts on the task to do it once a pull request it links reaches that branch (or \"at\": an RFC 3339 time, or \"jiraStatus\"); this replaces task.triggers, so keep the ones it has; the merge doesn't close a task with one not fired yet\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"summary\":\"...\"}'    # when the story changed\n"+
 		"Keep every field true as the work moves on: status, who, waitingFor (clear it once answered), jiraStatus. The title is a short name of the thing\n"+
 		"(\"TMDV-1870 All Matches sort by time\"): who owes what, since when, answered or not go in those fields; shorten a title that carries them.\n",

@@ -994,38 +994,6 @@ func TestPullsDone(t *testing.T) {
 	}
 }
 
-func TestPullsShipped(t *testing.T) {
-	onMain, onDev, closed := ghPull{Merged: true, Shipped: true}, ghPull{Merged: true}, ghPull{State: "closed"}
-	for _, c := range []struct {
-		pulls []ghPull
-		want  bool
-	}{
-		{[]ghPull{onMain, closed}, true},
-		{[]ghPull{onMain, onDev}, false},
-	} {
-		if got := pullsShipped(c.pulls); got != c.want {
-			t.Errorf("pullsShipped(%v) = %v, want %v", c.pulls, got, c.want)
-		}
-	}
-}
-
-func TestReleased(t *testing.T) {
-	p := ghPull{MergedAt: "2026-11-16T18:10:27Z"}
-	before, after, open := ghPull{MergedAt: "2026-11-16T17:00:00Z"}, ghPull{MergedAt: "2026-11-16T18:48:30Z"}, ghPull{}
-	for _, c := range []struct {
-		releases []ghPull
-		want     bool
-	}{
-		{[]ghPull{before, open}, false},
-		{[]ghPull{before, after}, true},
-		{nil, false},
-	} {
-		if got := released(&p, c.releases); got != c.want {
-			t.Errorf("released(%v) = %v, want %v", c.releases, got, c.want)
-		}
-	}
-}
-
 // gitRepo is a fresh repo with one commit, and tree, which makes .worktrees/name on a new branch name
 // with one commit and returns its path and tip (the merged head).
 func gitRepo(t *testing.T) (repo string, run func(dir string, args ...string) string, tree func(name string) (string, string)) {
@@ -1785,7 +1753,6 @@ func TestTriageKey(t *testing.T) {
 func TestSettleCloseOnMerge(t *testing.T) {
 	dir := t.TempDir()
 	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, home: dir}
-	pulls := []ghPull{{Merged: true, Shipped: true}}
 	for _, c := range []struct{ waitingFor, model, status string }{
 		{"PR review", "", "done"},
 		{"deploy to prod", `{"answer":"close","why":"deploys on merge","confidence":0.9}`, "done"},
@@ -1794,9 +1761,30 @@ func TestSettleCloseOnMerge(t *testing.T) {
 	} {
 		b.conf = Config{Agents: map[string]Agent{"haiku": fakeModel(t, dir, c.model)}}
 		b.st.Tasks = map[string]*Task{"a": {ID: "a", Status: "waiting", WaitingFor: c.waitingFor}}
-		b.settle("a", pulls)
+		b.settle("a")
 		if task := b.st.Tasks["a"]; task.Status != c.status || task.History[0].Kind != "decision" {
 			t.Errorf("%q / %s: status %s, history %+v, want %s after a decision", c.waitingFor, c.model, task.Status, task.History, c.status)
+		}
+	}
+}
+
+// Merged pull requests don't close a task while one of its triggers has not fired; once all have, they do.
+func TestSettlePendingTrigger(t *testing.T) {
+	dir := t.TempDir()
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, home: dir}
+	fired := time.Now()
+	for _, c := range []struct {
+		triggers []Trigger
+		status   string
+	}{
+		{[]Trigger{{On: "main", Do: "check prod", Fired: &fired}, {On: "main", Do: "close it"}}, "doing"},
+		{[]Trigger{{On: "main", Do: "check prod", Fired: &fired}}, "done"},
+		{nil, "done"},
+	} {
+		b.st.Tasks = map[string]*Task{"a": {ID: "a", Status: "doing", Triggers: c.triggers}}
+		b.settle("a")
+		if got := b.st.Tasks["a"].Status; got != c.status {
+			t.Errorf("triggers %+v: status %s, want %s", c.triggers, got, c.status)
 		}
 	}
 }

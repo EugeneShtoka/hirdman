@@ -108,6 +108,11 @@ h1 { font: 700 1.75rem/1.15 var(--display); margin: 0.125rem 0 0.375rem; text-wr
 .trigs details { grid-area: do; padding-left: 0.5rem; contain: inline-size; } /* its one-line text must not widen the dialog */
 .trigs summary { list-style: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .trigs summary::-webkit-details-marker { display: none; }
+/* A dialog section that folds: its heading is the toggle. */
+details.fold > summary { cursor: pointer; }
+details.fold > summary h3 { display: inline; }
+details.fold .count { font: 500 0.75rem var(--mono); color: var(--muted); }
+details.fold ul { margin: 0.5rem 0 0; padding-left: 1.25rem; display: grid; gap: 0.25rem; }
 .trigs details[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .trigs .fired-at { font: 0.75rem var(--mono); color: var(--muted); white-space: nowrap; }
 /* The filter: a dropdown of checkbox groups; what's unchecked is hidden. Each row's "only" shows on hover or focus. */
@@ -420,7 +425,8 @@ function renderDialog(fresh) {
     <div style="display:grid;gap:0.25rem"><label for="f-trig-do">Triggers: once this happens, an agent session does this</label>
       <ul class="trigs" id="d-trigs"></ul>
       ${trigField('<button type="button" class="btn" id="f-trig-add">Add trigger</button>')}</div>
-    <div><h3>History</h3><ol class="tl" id="d-hist" style="margin-top:0.5rem"></ol></div>
+    <details class="fold" id="d-why"><summary><h3>Why it's still open</h3></summary><ul id="d-why-list"></ul></details>
+    <details class="fold"><summary><h3>History</h3> <span class="count" id="d-hist-n"></span></summary><ol class="tl" id="d-hist" style="margin-top:0.5rem"></ol></details>
     <div class="actions">
       <div id="d-busy" style="display:contents"></div>
       <div style="display:grid;gap:0.25rem"><label for="f-comment">Guidance for the agent (optional: what to do, or what to find out)</label>
@@ -455,6 +461,9 @@ function renderDialog(fresh) {
   put($("d-trigs"), (t.triggers || []).map((x, i) => `<li${x.fired ? ' class="fired"' : ""}><span class="pill tag">${esc(trigWhen(x))}</span><details><summary>${esc(x.do)}</summary></details>${x.fired ? `<span class="fired-at">fired ${dm(x.fired)}</span>` : ""}<button type="button" class="untag" data-untrig="${i}" aria-label="Remove trigger ${esc(trigWhen(x))}">×</button></li>`).join(""));
   // Suggest every tag in use that this task doesn't have yet.
   put($("tag-list"), allTags().filter((g) => !(t.tags || []).includes(g)).map((g) => `<option value="${esc(g)}">`).join(""));
+  $("d-why").hidden = t.status === "done" || t.status === "dropped";
+  put($("d-why-list"), whyOpen(t).map((r) => `<li>${r}</li>`).join(""));
+  put($("d-hist-n"), String((t.history || []).length));
   put($("d-hist"), (t.history || []).slice().reverse().map((e) =>
     `<li><time title="${esc(e.at)}">${ymd(new Date(e.at)) === today ? hm(e.at) : dm(e.at) + " " + hm(e.at)}</time><span><span class="who">${esc(e.actor)} · ${esc(e.kind)}</span><br><span class="txt">${linkify(e.text, t.area)}</span></span></li>`).join("")
     || `<li><time>—</time><span class="hint">Nothing yet.</span></li>`);
@@ -464,6 +473,16 @@ function renderDialog(fresh) {
     ${t.who ? `<button class="btn primary" data-act="reply" ${busy ? "disabled" : ""}>Reply to ${esc(t.who)}</button>` : ""}
     ${late.map((k) => `<button class="btn primary" data-act="qa" data-key="${esc(k)}" ${busy ? "disabled" : ""}>Move ${esc(k)} to QA</button>`).join("")}
     ${endButton(t)}`);
+}
+// whyOpen is what keeps open task t from closing on its own (the board's settle rule, watch.go), as HTML lines.
+function whyOpen(t) {
+  const prs = (t.links || []).filter((l) => /github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/.test(l.url)).length;
+  return [
+    prs ? `It closes on its own once its ${prs === 1 ? "pull request is" : prs + " pull requests are"} merged into ${prs === 1 ? "its" : "their"} base branch (closed unmerged doesn't count).`
+      : "No pull request linked: only you or its agent can close it.",
+    ...(t.triggers || []).filter((x) => !x.fired).map((x) => `A trigger hasn't fired yet (${esc(trigWhen(x))}): the merge doesn't close the task before it does.`),
+    ...(t.status === "waiting" ? [`It is waiting for ${esc(t.waitingFor || "someone")}: the merge closes it only if that wait ends with it (a review).`] : []),
+  ];
 }
 // Close for a task still open, Delete for one already closed; the other two and Combine… are a click away in the menu.
 function endButton(t) {
