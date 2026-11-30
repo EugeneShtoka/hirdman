@@ -330,6 +330,8 @@ const carried = (t) => t.since ? Math.round((new Date(today) - new Date(t.since)
 
 // The board's cards are buttons, so their text stays plain; the open task's links work (link).
 function pills(t, link) {
+  // The open task's session pill opens it on claude.ai/code, where the Claude app takes the link on a phone.
+  const session = (pill) => link && t.job.remote ? `<a href="https://claude.ai/code/${esc(t.job.remote)}" target="_blank" rel="noopener" title="Open the session on claude.ai/code">${pill}</a>` : pill;
   const [gl, gc] = GROUP[t.group] || [t.group || "", ""], out = [];
   if (t.area && t.area !== "work") out.push(`<span class="pill">${esc(areaName(t.area))}</span>`);
   for (const g of t.tags || []) out.push(`<span class="pill tag">${esc(g)}</span>`);
@@ -337,8 +339,8 @@ function pills(t, link) {
   if (t.urgency && t.urgency !== "medium") out.push(`<span class="pill ${t.urgency === "high" ? "crit" : ""}">urgency ${esc(t.urgency)}</span>`);
   if (t.importance && t.importance !== "medium") out.push(`<span class="pill ${t.importance === "high" ? "warn" : ""}">importance ${esc(t.importance)}</span>`);
   if (t.job && t.job.question) out.push(`<span class="pill warn">Agent asks</span>`);
-  if (running(t)) out.push(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`);
-  else if (t.job && t.job.pane) out.push(`<span class="pill">session open</span>`);
+  if (running(t)) out.push(session(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`));
+  else if (t.job && t.job.pane) out.push(session(`<span class="pill">session open</span>`));
   else if (t.job && t.job.status === "failed") out.push(`<span class="pill crit">${esc(t.job.action)} failed</span>`);
   for (const k of t.jira || []) if ((t.jiraStatus || {})[k]) out.push(`<span class="pill">${esc(k)} ${esc(t.jiraStatus[k])}</span>`);
   if (preQa(t).length) out.push(`<span class="pill warn">Jira not in QA</span>`);
