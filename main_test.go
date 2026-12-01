@@ -253,7 +253,9 @@ func TestMergePatch(t *testing.T) {
 
 func TestHandleUpsertLevels(t *testing.T) {
 	dir := t.TempDir()
-	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, areas: []Area{{ID: "work", Name: "Work", Dir: dir}}}
+	// A created task's prep runs in the background: a stand-in agent, waited for below so it can't write into dir after the test.
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, areas: []Area{{ID: "work", Name: "Work", Dir: dir}},
+		conf: Config{Agents: map[string]Agent{"opus": {Command: "true"}}}}
 	b.st.Tasks = map[string]*Task{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /api/tasks/{id}", b.handleUpsert)
@@ -290,6 +292,14 @@ func TestHandleUpsertLevels(t *testing.T) {
 		if code := put(`{"triggers": [` + trig + `]}`); code != want {
 			t.Errorf("trigger %s: %d, want %d", trig, code, want)
 		}
+	}
+	prepped := func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return slices.ContainsFunc(b.st.Tasks["t1"].History, func(e Entry) bool { return e.Kind == "prep" })
+	}
+	for i := 0; i < 250 && !prepped(); i++ {
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -1680,7 +1690,7 @@ output = "text"
 argv = ["{command}", "` + dir + `/session", "{session}", "{model}", "{prompt}"]
 start = ["new", "{id}"]
 resume = ["again", "{id}"]`
-	for name, data := range map[string]string{"sh.toml": conf, "run": run, "session": `printf '%s\n' "$@" > "${0%/*}/args"`} {
+	for name, data := range map[string]string{"sh.toml": conf, "run": run, "session": `printf '%s\n' "$@" > "${0%/*}/args.tmp" && mv "${0%/*}/args.tmp" "${0%/*}/args"`} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1689,7 +1699,8 @@ resume = ["again", "{id}"]`
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &Board{ifaces: ifaces, home: dir, selfURL: "http://board", terminal: []string{"sh", "-c", `"$@"`, "sh"}}
+	// The terminal drops the session's `zsh -lic <script>` wrapper: the nix build sandbox has no zsh.
+	b := &Board{ifaces: ifaces, home: dir, selfURL: "http://board", terminal: []string{"sh", "-c", `shift 3; exec "$@"`, "sh"}}
 	ag := Agent{Interface: "sh"}
 	if s, text := b.runAgent(ag, dir, "hi", mcpSet{}, false); s != "ok" || text != "hi|" {
 		t.Errorf("run = %s %q, want ok and only the prompt", s, text)
