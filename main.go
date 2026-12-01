@@ -1,6 +1,6 @@
 // hirdman serves the daily brief as a task board and opens an interactive agent session
 // (wezterm mux, remote control) on a task when a button is pressed (reply, act, qa). Drop is handled here.
-// The agent command takes Claude Code's flags, hooks and remote control (see spawnSession, runAgent).
+// The agent runs as its interface describes: Claude Code by default (see Interface, spawnSession, runAgent).
 //
 // Config: HIRDMAN_CONFIG (~/.config/hirdman/config.toml), see Config: the MCP servers, [mcp.<name>] with "command" and
 // "args" or "url", see MCPServer; the board's areas, [[areas]] with "id", "name", "dir", "roadmap", "mcp", "briefEvery",
@@ -236,9 +236,9 @@ type MCPServer struct {
 
 // mcpFlags are the agent's flags that give it exactly the [mcp] servers names lists, nil being the folder's own config,
 // and to a session the board's own server too (handleMCP), as hirdman.
-func (b *Board) mcpFlags(names []string, session bool) []string {
+func (b *Board) mcpFlags(names []string, session bool) mcpSet {
 	if names == nil && !session {
-		return nil
+		return mcpSet{}
 	}
 	type server struct {
 		Type    string   `json:"type"`
@@ -260,14 +260,18 @@ func (b *Board) mcpFlags(names []string, session bool) []string {
 	data, _ := json.Marshal(struct { //nolint:errchkjson // strings only
 		Servers map[string]server `json:"mcpServers"`
 	}{servers})
-	if names == nil {
-		return []string{"--mcp-config", string(data)}
-	}
-	return []string{"--strict-mcp-config", "--mcp-config", string(data)}
+	return mcpSet{config: string(data), only: names != nil}
+}
+
+// mcpSet is the MCP servers a job gets: config, their {"mcpServers": ...} JSON, "" for none to pass; only, that they are
+// all it gets, not its folder's own as well.
+type mcpSet struct {
+	config string
+	only   bool
 }
 
 // mcpFor is mcpFlags for the area id's servers.
-func (b *Board) mcpFor(area string, session bool) []string {
+func (b *Board) mcpFor(area string, session bool) mcpSet {
 	var names []string
 	if i := slices.IndexFunc(b.areas, func(a Area) bool { return a.ID == area }); i >= 0 {
 		names = b.areas[i].MCP
@@ -275,22 +279,23 @@ func (b *Board) mcpFor(area string, session bool) []string {
 	return b.mcpFlags(names, session)
 }
 
-// Agent is one [agents.<name>]: kind "claude-code" is Claude Code, run as Command (empty is claude) on Model (its --model;
-// empty is its own default). Or Interface, one of the board's interfaces (see Interface), is a model called over HTTP on
-// Model, which answers the decisions' model tier only (use.decide).
+// Agent is one [agents.<name>]: Model (empty is its interface's own default) on Interface, one of the board's interfaces
+// (see Interface; empty is claude-code); Command, for a CLI interface, runs instead of the interface's own.
 type Agent struct {
-	Kind      string `toml:"kind,omitempty"`
 	Command   string `toml:"command,omitempty"`
 	Model     string `toml:"model,omitempty"`
 	Interface string `toml:"interface,omitempty"`
 }
 
-// Interface is one way to call a model over HTTP, a TOML file: the built-in ones (interfaces/, the generic protocols), and
-// the user's, interfaces/<name>.toml next to config.toml, each over the built-in one its Protocol names, if any. URL is
-// POSTed with Headers, where {key} is the interface's API key, from the keyring (see keyringKey). Decide is how a decision
-// goes: Body, a JSON template whose {model}, {prompt} (the question as the model tier's prompt), {question} (the question
-// alone), {options}, {criteria} (each option to null), {task} and {context} are JSON values; then either Text, the path
-// (see jsonPath) to a reply holding the JSON answer the prompt asks for, or Answer and Confidence, the paths to an answer
+// Interface is one way to run an agent or call a model, a TOML file: the built-in ones (interfaces/: claude-code and
+// the generic HTTP protocols), and the user's, interfaces/<name>.toml next to config.toml, each over the built-in one
+// its Protocol names, if any. A CLI interface runs Command (see cliArgv for its argvs and their flags): Run, a headless
+// run, read by Output ("stream-json", Claude Code's result event, or "text", all it prints), which also answers
+// decisions with NoTools; Session, an interactive one. An HTTP interface only decides: URL is POSTed with Headers,
+// where {key} is the interface's API key, from the keyring (see keyringKey). Decide is how a decision goes: Body, a
+// JSON template whose {model}, {prompt} (the question as the model tier's prompt), {question} (the question alone),
+// {options}, {criteria} (each option to null), {task} and {context} are JSON values; then either Text, the path (see
+// jsonPath) to a reply holding the JSON answer the prompt asks for, or Answer and Confidence, the paths to an answer
 // the model gives as such.
 type Interface struct {
 	Protocol string            `toml:"protocol"`
@@ -302,7 +307,85 @@ type Interface struct {
 		Answer     string `toml:"answer"`
 		Confidence string `toml:"confidence"`
 	} `toml:"decide"`
+	Command string   `toml:"command"`
+	Model   []string `toml:"model"`
+	MCP     []string `toml:"mcp"`
+	OnlyMCP []string `toml:"onlyMcp"`
+	NoTools []string `toml:"noTools"`
+	Run     struct {
+		Argv   []string `toml:"argv"`
+		Output string   `toml:"output"`
+	} `toml:"run"`
+	Session struct {
+		Argv      []string `toml:"argv"`
+		Start     []string `toml:"start"`
+		Resume    []string `toml:"resume"`
+		Hooks     string   `toml:"hooks"`
+		RemoteEnv string   `toml:"remoteEnv"`
+	} `toml:"session"`
 }
+
+// does reports whether i can do job: "session", "headless" or "decide".
+func (i *Interface) does(job string) bool {
+	switch job {
+	case "session":
+		return len(i.Session.Argv) > 0
+	case "headless":
+		return len(i.Run.Argv) > 0
+	}
+	return i.URL != "" || len(i.Run.Argv) > 0
+}
+
+// fragments are the argv elements that stand for a list of flags, or for nothing when it doesn't apply.
+var fragments = []string{"{model}", "{mcp}", "{onlyMcp}", "{noTools}", "{session}"}
+
+// cliArgv is CLI interface i's argv tmpl for agent ag with MCP servers mcp: an element of fragments is its flags from on,
+// or nothing when on has none for it; vars ("{x}", value, ...), with {command}, {model} and {mcpConfig}, are replaced
+// within every other element and within the flags.
+func (i *Interface) cliArgv(tmpl []string, ag *Agent, mcp mcpSet, on map[string][]string, vars ...string) []string {
+	on = maps.Clone(on)
+	if on == nil {
+		on = map[string][]string{}
+	}
+	if ag.Model != "" {
+		on["{model}"] = i.Model
+	}
+	if mcp.config != "" {
+		on["{mcp}"] = i.MCP
+	}
+	if mcp.only {
+		on["{onlyMcp}"] = i.OnlyMCP
+	}
+	vars = append(vars, "{command}", cmp.Or(ag.Command, i.Command), "{model}", ag.Model, "{mcpConfig}", mcp.config)
+	var argv []string
+	for _, a := range tmpl {
+		if f, ok := on[a]; ok {
+			argv = append(argv, expand(f, vars...)...)
+		} else if !slices.Contains(fragments, a) {
+			argv = append(argv, expand([]string{a}, vars...)...)
+		}
+	}
+	return argv
+}
+
+// iface is agent ag's interface: the board's, else a built-in one (a board the tests make has none of its own).
+func (b *Board) iface(ag *Agent) (*Interface, error) {
+	name := cmp.Or(ag.Interface, "claude-code")
+	i, ok := b.ifaces[name]
+	if !ok {
+		i, ok = builtins()[name]
+	}
+	if !ok {
+		return nil, fmt.Errorf("iface: no interface %q", name)
+	}
+	return &i, nil
+}
+
+// builtins is the built-in interfaces; TestLoadInterfaces keeps them parsing.
+var builtins = sync.OnceValue(func() map[string]Interface {
+	ifaces, _ := loadInterfaces("")
+	return ifaces
+})
 
 //go:embed interfaces/*.toml
 var builtinInterfaces embed.FS
@@ -361,11 +444,22 @@ func parseInterface(data string, builtin map[string]Interface) (Interface, error
 		return i, fmt.Errorf("parseInterface: %w", err)
 	case len(md.Undecoded()) > 0:
 		return i, fmt.Errorf("unknown key %s", md.Undecoded()[0])
-	case i.URL == "" || i.Decide.Body == "" || (i.Decide.Text == "") == (i.Decide.Answer == ""):
-		return i, errors.New("want a url, a decide body, and its text or answer path")
+	case (i.URL == "") == (i.Command == ""):
+		return i, errors.New("want a url (an HTTP interface) or a command (a CLI one)")
+	case i.URL != "" && (i.Decide.Body == "" || (i.Decide.Text == "") == (i.Decide.Answer == "")):
+		return i, errors.New("want a decide body, and its text or answer path")
+	case i.Command != "" && !i.does("headless") && !i.does("session"):
+		return i, errors.New("want a run or a session argv")
+	case i.does("headless") && i.Run.Output != "stream-json" && i.Run.Output != "text":
+		return i, fmt.Errorf("run output %q, want stream-json or text", i.Run.Output)
+	case !envRe.MatchString(i.Session.RemoteEnv):
+		return i, fmt.Errorf("session remoteEnv %q: want an env var name", i.Session.RemoteEnv)
 	}
 	return i, nil
 }
+
+// envRe is an env var name, or none.
+var envRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)?$`)
 
 // keyringKey is interface name's API key, from the Secret Service keyring (service hirdman, provider name).
 func keyringKey(name string) (string, error) {
@@ -398,15 +492,6 @@ func (b *Board) handleKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// argv is a's command line for a job's flags.
-func (a Agent) argv(flags ...string) []string {
-	argv := slices.Concat([]string{cmp.Or(a.Command, "claude")}, flags)
-	if a.Model != "" {
-		argv = append(argv, "--model", a.Model)
-	}
-	return argv
 }
 
 // Host is one [hosts.<name>]: a terminal multiplexer interactive sessions run in, by its commands, each an argv whose
@@ -484,7 +569,7 @@ type Use struct {
 // defaultAgents and defaultUse are what config.toml's own [agents] and [use] add to and override: Haiku for the light jobs,
 // Opus for code.
 var (
-	defaultAgents = map[string]Agent{"haiku": {Kind: "claude-code", Model: "haiku"}, "opus": {Kind: "claude-code", Model: "opus"}}
+	defaultAgents = map[string]Agent{"haiku": {Model: "haiku"}, "opus": {Model: "opus"}}
 	defaultUse    = Use{Session: "opus", Headless: "opus", Decide: "haiku"}
 )
 
@@ -1600,17 +1685,17 @@ func (b *Board) start(t *Task, req actRequest) {
 		verb, t.Job.Session, t.Job.Pane, t.Job.Remote = "Continued", prev.Session, prev.Pane, prev.Remote
 		err = b.sendText(t.Job.Pane, prompt)
 	default:
-		idFlag := "--resume"
-		if t.Job.SessionID != "" {
+		resume := t.Job.SessionID != ""
+		if resume {
 			verb = "Resumed"
 		} else {
-			idFlag, t.Job.SessionID = "--session-id", newSessionID()
+			t.Job.SessionID = newSessionID()
 		}
 		t.Job.Session = t.ID + "-" + req.Action
 		var dir string
 		if dir, err = b.dirFor(t); err == nil {
 			t.Job.Pane, err = b.spawnSession(b.agentFor("session", t.Area, ""), dir, t.ID, t.Job.Session,
-				slices.Concat(b.mcpFor(t.Area, true), []string{idFlag, t.Job.SessionID, prompt})...)
+				launch{mcp: b.mcpFor(t.Area, true), id: t.Job.SessionID, resume: resume, prompt: prompt})
 		}
 	}
 	if err != nil {
@@ -1626,8 +1711,14 @@ func (b *Board) start(t *Task, req actRequest) {
 	if attach != "" {
 		attach = " (" + attach + ")"
 	}
-	b.note(t, "agent", "session", fmt.Sprintf("%s session %q in %s: attach there%s, or on claude.ai/code (remote control).", verb, t.Job.Session, where, attach))
+	if ag := b.agentFor("session", t.Area, ""); remoteControl(b.iface(&ag)) {
+		attach += ", or on claude.ai/code (remote control)"
+	}
+	b.note(t, "agent", "session", fmt.Sprintf("%s session %q in %s: attach there%s.", verb, t.Job.Session, where, attach))
 }
+
+// remoteControl reports whether interface i's sessions report a remote-control session.
+func remoteControl(i *Interface, err error) bool { return err == nil && i.Session.RemoteEnv != "" }
 
 // newSessionID is a random (v4) UUID, the form the agent's --session-id takes.
 func newSessionID() string {
@@ -1637,28 +1728,47 @@ func newSessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:])
 }
 
-// spawnSession opens an interactive session of agent ag and returns its id in its host, a wezterm pane id by default
-// ("" in a terminal command line, which the board can't watch);
-// args end the agent's argv: its MCP flags, the session id to start or resume, and the prompt.
+// launch is what a session starts with: its MCP servers, its session id, to start or to resume, and its prompt.
+type launch struct {
+	mcp    mcpSet
+	id     string
+	resume bool
+	prompt string
+}
+
+// spawnSession opens an interactive session of agent ag named name on task id, as l says, and returns its id in its host,
+// a wezterm pane id by default ("" in a terminal command line, which the board can't watch).
 // The session closes when the agent exits, so a live session in the host means a live agent.
-func (b *Board) spawnSession(ag Agent, dir, id, name string, args ...string) (string, error) {
+func (b *Board) spawnSession(ag Agent, dir, id, name string, l launch) (string, error) {
+	i, err := b.iface(&ag)
+	if err != nil {
+		return "", fmt.Errorf("spawn: %w", err)
+	}
 	// Its questions wait on the board (handleAsk) for up to a day; the task id is path-escaped, so it can't break the quotes.
 	post := func(path string) string {
 		return fmt.Sprintf("curl -s -X POST '%s/api/tasks/%s/%s' -H 'Content-Type: application/json' --data-binary @-", b.selfURL, url.PathEscape(id), path)
 	}
-	// Its remote-control id is in the env Claude Code gives its hooks once it is connected.
-	onSession := []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": post("session") + ` -H "Hirdman-Remote: $CLAUDE_CODE_BRIDGE_SESSION_ID"`}}}}
-	settings, err := json.Marshal(map[string]any{"hooks": map[string]any{
-		"PreToolUse": []any{map[string]any{
-			"matcher": "AskUserQuestion", "hooks": []any{map[string]any{"type": "command", "command": post("ask"), "timeout": 86400}}}},
-		"Stop": onSession, "StopFailure": onSession, "SessionEnd": onSession}})
-	if err != nil {
-		return "", fmt.Errorf("spawn: %w", err)
+	report := post("session")
+	if i.Session.RemoteEnv != "" { // its remote-control id, in the env its hooks get once it is connected
+		report += ` -H "Hirdman-Remote: $` + i.Session.RemoteEnv + `"`
+	}
+	ask, _ := json.Marshal(post("ask")) //nolint:errchkjson // a string
+	rep, _ := json.Marshal(report)      //nolint:errchkjson // a string
+	var hooks bytes.Buffer
+	if i.Session.Hooks != "" {
+		filled := strings.NewReplacer("{ask}", string(ask), "{report}", string(rep)).Replace(i.Session.Hooks)
+		if cerr := json.Compact(&hooks, []byte(filled)); cerr != nil {
+			return "", fmt.Errorf("spawn: %s: its session hooks: %w", cmp.Or(ag.Interface, "claude-code"), cerr)
+		}
+	}
+	start := map[string][]string{"{session}": i.Session.Start}
+	if l.resume {
+		start["{session}"] = i.Session.Resume
 	}
 	// zsh -lic gives the session the user's login env; the service's own PATH is bare.
 	// The agent command and the prompt reach zsh as "$0" and "$@", never as shell text.
 	session := slices.Concat([]string{"zsh", "-lic", `exec "$0" "$@"`},
-		ag.argv("--permission-mode", "auto", "--remote-control", name, "-n", name, "--settings", string(settings)), args)
+		i.cliArgv(i.Session.Argv, &ag, l.mcp, start, "{prompt}", l.prompt, "{name}", name, "{id}", l.id, "{hooks}", hooks.String()))
 	if _, h, ok := b.host(); ok {
 		return h.spawn(dir, name, session)
 	}
@@ -1874,7 +1984,7 @@ func (b *Board) resume(t *Task) bool {
 	pane := ""
 	if err == nil {
 		pane, err = b.spawnSession(b.agentFor("session", t.Area, ""), dir, t.ID, j.Session,
-			slices.Concat(b.mcpFor(t.Area, true), []string{"--resume", j.SessionID, resumePrompt})...)
+			launch{mcp: b.mcpFor(t.Area, true), id: j.SessionID, resume: true, prompt: resumePrompt})
 	}
 	if err != nil {
 		b.note(t, "agent", "session", fmt.Sprintf("Could not resume session %q: %v", j.Session, err))
@@ -2174,10 +2284,10 @@ func (b *Board) logf(kind, format string, args ...any) {
 	}
 }
 
-// run is a Jira update's headless run of agent ag in the task's folder, with the agent's flags; prev is the task's job
+// run is a Jira update's headless run of agent ag in the task's folder, with MCP servers mcp; prev is the task's job
 // before it, whose session the task keeps for its next Act.
-func (b *Board) run(ag Agent, id, dir, action, prompt string, prev *Job, flags []string) {
-	status, text := runAgent(ag, dir, prompt, flags...)
+func (b *Board) run(ag Agent, id, dir, action, prompt string, prev *Job, mcp mcpSet) {
+	status, text := b.runAgent(ag, dir, prompt, mcp, false)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -2202,13 +2312,24 @@ type streamEvent struct {
 	IsError bool   `json:"is_error"`
 }
 
-// runAgent runs one headless session of agent ag, with flags after its own, and returns its final message.
-// It reads stream-json because `--output-format json` only prints at exit, and the
-// process can linger after its result (async hooks); it's killed 30s after the result.
-func runAgent(ag Agent, dir, prompt string, flags ...string) (status, text string) {
+// runAgent runs one headless session of agent ag with MCP servers mcp, without tools for noTools (a decision), and
+// returns its final message. Claude Code's stream-json is read because `--output-format json` only prints at exit, and
+// the process can linger after its result (async hooks); it's killed 30s after the result.
+func (b *Board) runAgent(ag Agent, dir, prompt string, mcp mcpSet, noTools bool) (status, text string) {
+	i, err := b.iface(&ag)
+	if err != nil {
+		return "failed", err.Error()
+	}
+	if !i.does("headless") {
+		return "failed", fmt.Sprintf("runAgent: interface %s has no headless run", cmp.Or(ag.Interface, "claude-code"))
+	}
+	var on map[string][]string
+	if noTools {
+		on = map[string][]string{"{noTools}": i.NoTools}
+	}
+	argv := i.cliArgv(i.Run.Argv, &ag, mcp, on, "{prompt}", prompt)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	argv := ag.argv(append([]string{"-p", prompt, "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"}, flags...)...)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // the agent is config.toml's, the service's own setting
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "HIRDMAN=1")
@@ -2226,6 +2347,19 @@ func runAgent(ag Agent, dir, prompt string, flags ...string) (status, text strin
 		return "failed", err.Error()
 	}
 
+	return readOutput(i.Run.Output, cmd, out, &stderr, cancel)
+}
+
+// readOutput is the status and final message of headless run cmd, from its stdout out as format says: "text", all it
+// prints, or "stream-json", its result event, after which cancel ends it in 30s.
+func readOutput(format string, cmd *exec.Cmd, out io.Reader, stderr *strings.Builder, cancel func()) (status, text string) {
+	if format == "text" {
+		all, rerr := io.ReadAll(io.LimitReader(out, 16<<20))
+		if werr := cmd.Wait(); werr != nil || rerr != nil {
+			return "failed", strings.TrimSpace(fmt.Sprintf("%v\n%s\n%s", cmp.Or(werr, rerr), all, stderr.String()))
+		}
+		return "ok", strings.TrimSpace(string(all))
+	}
 	var res *streamEvent
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
@@ -2493,8 +2627,8 @@ func (b *Board) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	now["HIRDMAN_ADDR"], env["HIRDMAN_ADDR"] = os.Getenv("HIRDMAN_ADDR"), b.env["HIRDMAN_ADDR"]
 	keys := map[string]bool{} // interface -> its key is in the keyring
-	for name, i := range b.ifaces {
-		if i.keyed() {
+	for name := range b.ifaces {
+		if i := b.ifaces[name]; i.keyed() {
 			_, err := keyringKey(name)
 			keys[name] = err == nil
 		}
@@ -2608,7 +2742,7 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 			}
 		}
 	}
-	if err := checkAgents(c, uses, b.ifaces); err != nil {
+	if err := b.checkAgents(c, uses); err != nil {
 		return nil, err
 	}
 	if err := checkDecisions(c); err != nil {
@@ -2621,18 +2755,22 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 	return areas, checkMCP(c, areas)
 }
 
-// checkAgents refuses an agent that is neither claude-code nor on one of ifaces, and one on an interface anywhere but
-// use.decide: it has no tools to work with.
-func checkAgents(c *Config, uses map[string]Use, ifaces map[string]Interface) error {
+// checkAgents refuses an agent on an interface there is none of, and one a job uses whose interface can't do that job
+// (an HTTP one only decides).
+func (b *Board) checkAgents(c *Config, uses map[string]Use) error {
 	for name, a := range c.Agents {
-		if _, ok := ifaces[a.Interface]; a.Interface == "" && a.Kind != "claude-code" || a.Interface != "" && (a.Kind != "" || !ok) {
-			return fmt.Errorf("agents.%s: want kind = \"claude-code\", or the interface of one of %s", name, slices.Sorted(maps.Keys(ifaces)))
+		if _, err := b.iface(&a); err != nil {
+			return fmt.Errorf("agents.%s: %w", name, err)
 		}
 	}
 	for where, u := range uses {
-		for _, name := range []string{u.Session, u.Headless} {
-			if c.Agents[name].Interface != "" {
-				return fmt.Errorf("%s: agent %q is a model on an interface, it only decides", where, name)
+		for job, name := range map[string]string{"session": u.Session, "headless": u.Headless, "decide": u.Decide} {
+			a, ok := c.Agents[name]
+			if !ok {
+				a = defaultAgents[name]
+			}
+			if i, err := b.iface(&a); name != "" && err == nil && !i.does(job) {
+				return fmt.Errorf("%s: agent %q is on interface %s, which has no %s", where, name, cmp.Or(a.Interface, "claude-code"), job)
 			}
 		}
 	}

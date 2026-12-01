@@ -1,0 +1,30 @@
+# Claude Code, the board's default agent: a CLI interface, run as its command (an agent's own command overrides it).
+# In an argv, an element that is just {model}, {mcp}, {onlyMcp}, {noTools} or {session} is that list of flags below, or
+# nothing when it doesn't apply; {command}, {prompt}, {model}, {mcpConfig}, {name}, {id} and {hooks} are replaced within
+# any element.
+command = "claude"
+model = ["--model", "{model}"]        # when the agent names a model
+mcp = ["--mcp-config", "{mcpConfig}"] # the MCP servers a job gets, as {"mcpServers": {...}} JSON
+onlyMcp = ["--strict-mcp-config"]     # when those are all it gets, not its folder's own as well
+noTools = ["--tools", ""]             # the decisions' model tier
+
+# A headless run: a brief, a triage, a Jira update, a task's prep, a decision.
+[run]
+argv = ["{command}", "-p", "{prompt}", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose",
+  "{onlyMcp}", "{mcp}", "{noTools}", "{model}"]
+output = "stream-json" # its result event; "text" is all it prints
+
+# An interactive session a button opens, named {name}, as session {id}: started, or resumed.
+[session]
+argv = ["{command}", "--permission-mode", "auto", "--remote-control", "{name}", "-n", "{name}", "--settings", "{hooks}",
+  "{onlyMcp}", "{mcp}", "{model}", "{session}", "{prompt}"]
+start = ["--session-id", "{id}"]
+resume = ["--resume", "{id}"]
+# {hooks}: its questions wait on the board ({ask}), and its stops report to it ({report}), with its remote-control session
+# id, which its hooks find in remoteEnv.
+remoteEnv = "CLAUDE_CODE_BRIDGE_SESSION_ID"
+hooks = '''{"hooks": {
+  "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": {ask}, "timeout": 86400}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": {report}}]}],
+  "StopFailure": [{"hooks": [{"type": "command", "command": {report}}]}],
+  "SessionEnd": [{"hooks": [{"type": "command", "command": {report}}]}]}}'''

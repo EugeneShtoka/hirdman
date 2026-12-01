@@ -24,7 +24,8 @@ One Go binary, standard library plus a TOML parser; the whole page is `index.htm
 ## Requirements
 
 - Go (the version in `go.mod`'s `toolchain` line, which `make` downloads)
-- An agent CLI that takes Claude Code's flags: [`claude`](https://claude.com/claude-code) on `PATH` by default
+- An agent CLI: [`claude`](https://claude.com/claude-code) on `PATH` by default, or another one described as a
+  [CLI interface](#model-interfaces)
 - wezterm, unless `HIRDMAN_TERMINAL` names another terminal
 - Optional: `gh` (GitHub watcher), a kith MCP server (Jira watcher)
 
@@ -78,9 +79,8 @@ files the roadmap run reads; unset is `roadmap.md`, `TODO.md` and the like, `[]`
 each a `prompt`, or `builtin = "roadmap"`; unset is the roadmap run, `[]` no brief; a prompt's `agent` overrides the
 area's `use.headless`), `mcp`, `feeds`, `briefEvery`, `issueUrl`, `prUrl`, `use` (the area's own `[use]` picks).
 
-Agents are `[agents.<name>]` entries of `kind = "claude-code"` (Claude Code) with a `command` (default
-`claude`) and a `model` (its `--model`), or entries with an `interface` and a `model`: a model called over HTTP, which
-only answers the decisions' `model` tier (see [Model interfaces](#model-interfaces)). `[use]` picks one per job: `session` (the sessions the buttons open: code
+Agents are `[agents.<name>]` entries: a `model` on an `interface` (see [Model interfaces](#model-interfaces); unset is
+`claude-code`, Claude Code), and for a CLI interface a `command` to run instead of its own. `[use]` picks one per job: `session` (the sessions the buttons open: code
 investigation and implementation), `headless` (brief runs, a new task's prep, a Jira update's refresh of its task, the
 triage of an untracked ticket) and `decide` (the light headless jobs: the decisions' `model` tier, the Jira check of a
 closed task). Built in,
@@ -88,11 +88,9 @@ and what your own entries add to or override:
 
 ```toml
 [agents.haiku]
-kind = "claude-code"
 model = "haiku"
 
 [agents.opus]
-kind = "claude-code"
 model = "opus"
 
 [use]
@@ -116,9 +114,9 @@ triage = { by = ["model", "agent"] }             # an untracked ticket in a feed
 
 ### Model interfaces
 
-An interface is how to call a model over HTTP, a TOML file. Three generic protocols are built in (`interfaces/` in this
-repo): `openai-chat` (OpenAI Chat Completions, which most services and local servers speak), `openai-responses` and
-`anthropic-messages`. Your own go in `interfaces/<name>.toml` next to `config.toml`: a service that speaks one of those
+An interface is how to run an agent or call a model, a TOML file. Built in (`interfaces/` in this repo): `claude-code`, a
+CLI interface, and three generic HTTP protocols: `openai-chat` (OpenAI Chat Completions, which most services and local
+servers speak), `openai-responses` and `anthropic-messages`. Your own go in `interfaces/<name>.toml` next to `config.toml`: a service that speaks one of those
 names it as its `protocol` and gives its `url`, and anything else describes its call in full. An interface's API key is
 kept in the system keyring (Secret Service, `service hirdman provider <name>`), stored from the settings page's API keys,
 never in a file. A decide agent on an interface takes the decisions' `model` tier from Haiku; a closed task's Jira check,
@@ -157,6 +155,15 @@ decide = "jev"
 ```
 
 An answer below 0.7 confidence counts as unsure, as Haiku's does.
+
+A CLI interface runs a `command` on argv templates: `[run]` for headless runs (which also answer decisions, with its
+`noTools` flags), read as its `output` says (`text`, all it prints, or `stream-json`, Claude Code's result event), and
+`[session]` for the sessions the buttons open, with `start` and `resume` flags for a new session id or a known one, and
+optional Claude Code `hooks`. In an argv, `{model}`, `{mcp}`, `{onlyMcp}`, `{noTools}` and `{session}` alone stand for
+those flag lists, or for nothing when they don't apply. [`interfaces/claude-code.toml`](interfaces/claude-code.toml) is
+the full example; an agent CLI goes on it as an `interfaces/<name>.toml` of its own, and `[agents.<name>] interface =
+"<name>"`. Only an interface with Claude Code's hooks gets the board's answered questions and remote-control links; any
+session can still use the board's `ask_board` MCP tool.
 
 `[mcp.<name>]` is an MCP server: a stdio `command` (with `args`), or an HTTP `url`. An area's `mcp` lists the servers its
 agents (sessions, Jira updates, triage, its brief runs) get, and only those (`--mcp-config` with `--strict-mcp-config`);
