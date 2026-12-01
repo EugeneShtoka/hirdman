@@ -114,8 +114,8 @@ triage = { by = ["model", "agent"] }             # an untracked ticket in a feed
 
 ### Model interfaces
 
-An interface is how to run an agent or call a model, a TOML file. Built in (`interfaces/` in this repo): `claude-code`, a
-CLI interface, and three generic HTTP protocols: `openai-chat` (OpenAI Chat Completions, which most services and local
+An interface is how to run an agent or call a model, a TOML file. Built in (`interfaces/` in this repo): `claude-code` and `gemini`,
+CLI interfaces, and three generic HTTP protocols: `openai-chat` (OpenAI Chat Completions, which most services and local
 servers speak), `openai-responses` and `anthropic-messages`. Your own go in `interfaces/<name>.toml` next to `config.toml`: a service that speaks one of those
 names it as its `protocol` and gives its `url`, and anything else describes its call in full. An interface's API key is
 kept in the system keyring (Secret Service, `service hirdman provider <name>`), stored from the settings page's API keys,
@@ -162,7 +162,8 @@ A CLI interface runs a `command` on argv templates: `[run]` for headless runs (w
 optional Claude Code `hooks`. In an argv, `{model}`, `{mcp}`, `{onlyMcp}`, `{noTools}` and `{session}` alone stand for
 those flag lists, or for nothing when they don't apply. [`interfaces/claude-code.toml`](interfaces/claude-code.toml) is
 the full example; an agent CLI goes on it as an `interfaces/<name>.toml` of its own, and `[agents.<name>] interface =
-"<name>"`. Only an interface with Claude Code's hooks gets the board's answered questions and remote-control links; any
+"<name>"`. A CLI that reads its MCP servers from a file takes `{mcpFile}`, a file the board writes them to:
+[`interfaces/gemini.toml`](interfaces/gemini.toml), Gemini CLI, built in, does. Only an interface with Claude Code's hooks gets the board's answered questions and remote-control links; any
 session can still use the board's `ask_board` MCP tool.
 
 `[mcp.<name>]` is an MCP server: a stdio `command` (with `args`), or an HTTP `url`. An area's `mcp` lists the servers its
