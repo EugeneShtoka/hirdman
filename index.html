@@ -645,6 +645,8 @@ $("dlg").addEventListener("click", (e) => {
   if (e.target.id === "s-add") return editProjects((ps) => ps.push({}));
   const rp = e.target.closest("[data-unproj]");
   if (rp) return removeProject(+rp.dataset.unproj);
+  const ks = e.target.closest("[data-key-save]");
+  if (ks) return saveKey(ks.dataset.keySave);
   if (e.target.id === "f-comb-go") return combine(openId, $("f-comb").value);
   const f = e.target.closest("[data-unfile]");
   if (f) { pend.splice(+f.dataset.unfile, 1); return showFiles(); }
@@ -833,7 +835,7 @@ function removeProject(i) {
 async function renderSettings() {
   openId = null;
   const r = await fetch("api/settings").catch(() => null);
-  const { settings: now = {}, env = {} } = r && r.ok ? await r.json() : {};
+  const { settings: now = {}, env = {}, keys = {} } = r && r.ok ? await r.json() : {};
   const field = ([k, label, hint, kind]) => {
     // A setting the service's env sets wins over the file, so it is shown only.
     const v = now[k] || "", id = "s-" + k, byEnv = kind !== "ro" && kind !== "projects" && !!env[k], ro = kind === "ro" || byEnv;
@@ -857,7 +859,23 @@ async function renderSettings() {
       ${SETTINGS.map(([cat, fields]) => `<h3>${cat}</h3>${fields.map(field).join("")}`).join("")}
       <div class="btns"><button class="btn primary" type="submit">Save and restart the board</button></div>
       <div class="err" id="s-err" hidden></div><div class="hint" id="s-ok" hidden></div>
-    </form>` : `<div class="err">Couldn't read the board's settings.</div>`}`;
+    </form>
+    <h3>API keys</h3>
+    <span class="hint">The key of each model interface, kept in the system keyring (never in a file) and never shown again. An agent with interface = "name" in config.toml's [agents] decides on it.</span>
+    ${Object.keys(keys).sort().map((k) => `<label for="k-${esc(k)}">${esc(k)} <span class="hint">${keys[k] ? "stored" : "not stored"}</span>
+      <input type="password" id="k-${esc(k)}" autocomplete="off" placeholder="${keys[k] ? "Replace the key" : "Paste the key"}"></label>
+      <div class="btns"><button type="button" class="btn" data-key-save="${esc(k)}">Save ${esc(k)} key</button></div>`).join("")}
+    <div class="err" id="k-err" hidden></div>` : `<div class="err">Couldn't read the board's settings.</div>`}`;
+}
+// A key goes straight to the keyring; the field is cleared whatever the answer.
+async function saveKey(name) {
+  const el = $("k-" + name), key = el.value.trim();
+  el.value = "";
+  if (!key) return;
+  const r = await fetch("api/keys/" + encodeURIComponent(name), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }) }).catch(() => null);
+  $("k-err").hidden = !!(r && r.ok);
+  if (r && r.ok) await renderSettings();
+  else $("k-err").textContent = (r && (await r.json().catch(() => ({}))).error) || "Couldn't store the key.";
 }
 async function saveSettings(e) {
   e.preventDefault();

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -994,9 +995,32 @@ Context: %s
 
 Reply with only a JSON object: {"answer": one of %s, or "unsure", "why": "<one short line>", "confidence": <0 to 1>}`,
 		qu.ask, task, cmp.Or(context, "none"), opts)
-	status, text := runAgent(b.agentFor("decide", t.Area, ""), b.home, prompt, "--tools", "", "--strict-mcp-config")
-	if status != "ok" {
-		return "", "", fmt.Errorf("askModel: %s", text)
+	ag := b.agentFor("decide", t.Area, "")
+	var text string
+	if ag.Interface != "" {
+		i := b.ifaces[ag.Interface]
+		vars := map[string]any{"model": ag.Model, "prompt": prompt, "question": qu.ask, "options": qu.opts, "task": json.RawMessage(task),
+			"context": cmp.Or(context, "none")}
+		criteria := map[string]any{}
+		for _, o := range qu.opts {
+			criteria[o] = nil // the question says what each means
+		}
+		vars["criteria"] = criteria
+		reply, err := callInterface(ag.Interface, &i, vars)
+		if err != nil {
+			return "", "", fmt.Errorf("askModel: %w", err)
+		}
+		if i.Decide.Answer != "" {
+			return directAnswer(&i, reply)
+		}
+		if text, err = jsonString(reply, i.Decide.Text); err != nil {
+			return "", "", fmt.Errorf("askModel: %w", err)
+		}
+	} else {
+		var status string
+		if status, text = runAgent(ag, b.home, prompt, "--tools", "", "--strict-mcp-config"); status != "ok" {
+			return "", "", fmt.Errorf("askModel: %s", text)
+		}
 	}
 	var a struct {
 		Answer     string  `json:"answer"`
@@ -1011,6 +1035,140 @@ Reply with only a JSON object: {"answer": one of %s, or "unsure", "why": "<one s
 		return "", fmt.Sprintf("%s (confidence %.2f)", a.Why, a.Confidence), nil
 	}
 	return a.Answer, a.Why, nil
+}
+
+// directAnswer is the answer interface i's model gave as such in reply, "" when its confidence is under sure.
+func directAnswer(i *Interface, reply any) (answer, why string, err error) {
+	if answer, err = jsonString(reply, i.Decide.Answer); err != nil {
+		return "", "", fmt.Errorf("directAnswer: %w", err)
+	}
+	conf := 1.0
+	if i.Decide.Confidence != "" {
+		v, err := jsonPath(reply, i.Decide.Confidence)
+		var ok bool
+		if conf, ok = v.(float64); err != nil || !ok {
+			return "", "", fmt.Errorf("directAnswer: confidence %s: not a number in %v", i.Decide.Confidence, reply)
+		}
+	}
+	why = fmt.Sprintf("%s, confidence %.2f", answer, conf)
+	if conf < sure {
+		return "", why, nil
+	}
+	return answer, why, nil
+}
+
+// callInterface POSTs interface i's decide body, its placeholders replaced by vars' values as JSON, and returns the reply,
+// decoded. The API key of interface name comes from the keyring, when its headers take one.
+func callInterface(name string, i *Interface, vars map[string]any) (any, error) {
+	var pairs []string
+	for k, v := range vars {
+		js, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("callInterface: %w", err)
+		}
+		pairs = append(pairs, "{"+k+"}", string(js))
+	}
+	body := strings.NewReplacer(pairs...).Replace(i.Decide.Body)
+	if !json.Valid([]byte(body)) {
+		return nil, fmt.Errorf("callInterface: %s: the decide body is not JSON: %s", name, body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.URL, strings.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("callInterface: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for h, v := range i.Headers {
+		if strings.Contains(v, "{key}") {
+			key, kerr := keyringKey(name)
+			if kerr != nil {
+				return nil, kerr
+			}
+			v = strings.ReplaceAll(v, "{key}", key)
+		}
+		req.Header.Set(h, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("callInterface: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("callInterface: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("callInterface: %s: %s: %s", name, resp.Status, data)
+	}
+	var reply any
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return nil, fmt.Errorf("callInterface: %s: %w", name, err)
+	}
+	return reply, nil
+}
+
+// pathStep is one step of a jsonPath: .key, [n] (negative from the end), or [field=value], the first item whose field is
+// value.
+var pathStep = regexp.MustCompile(`^(?:\.?([^.\[\]]+)|\[(-?\d+)\]|\[([^=\]]+)=([^\]]*)\])`)
+
+// jsonPath is the value at path in v, decoded JSON: steps such as choices[0].message.content or
+// output[type=message].content[-1].text.
+func jsonPath(v any, path string) (any, error) {
+	for rest := path; rest != ""; {
+		m := pathStep.FindStringSubmatch(rest)
+		if m == nil {
+			return nil, fmt.Errorf("jsonPath: bad path %q at %q", path, rest)
+		}
+		rest = rest[len(m[0]):]
+		var ok bool
+		if v, ok = step(v, m); !ok {
+			return nil, fmt.Errorf("jsonPath: nothing at %q of %q", strings.TrimSuffix(path, rest), path)
+		}
+	}
+	return v, nil
+}
+
+// step is the value of v at one pathStep match m, and whether there is one.
+func step(v any, m []string) (any, bool) {
+	switch {
+	case m[1] != "":
+		obj, _ := v.(map[string]any)
+		got, ok := obj[m[1]]
+		return got, ok
+	case m[2] != "":
+		arr, _ := v.([]any)
+		n, _ := strconv.Atoi(m[2]) // the pattern makes it a number
+		if n < 0 {
+			n += len(arr)
+		}
+		if n < 0 || n >= len(arr) {
+			return nil, false
+		}
+		return arr[n], true
+	}
+	arr, _ := v.([]any)
+	i := slices.IndexFunc(arr, func(e any) bool {
+		obj, _ := e.(map[string]any)
+		return obj[m[3]] != nil && fmt.Sprint(obj[m[3]]) == m[4]
+	})
+	if i < 0 {
+		return nil, false
+	}
+	return arr[i], true
+}
+
+// jsonString is the string at path in v.
+func jsonString(v any, path string) (string, error) {
+	got, err := jsonPath(v, path)
+	if err != nil {
+		return "", err
+	}
+	s, ok := got.(string)
+	if !ok {
+		return "", fmt.Errorf("jsonString: %s is not a string: %v", path, got)
+	}
+	return s, nil
 }
 
 // snapshot is a copy of task id that decide can read without mu.
@@ -1053,7 +1211,11 @@ func (b *Board) doneNow(t *Task) {
 		if dir, err := b.dirFor(t); err != nil {
 			b.note(t, "board", "qa", "No Jira check: "+err.Error())
 		} else {
-			go b.checkJira(b.agentFor("decide", t.Area, ""), t.ID, t.Title, dir, t.Jira, b.mcpFor(t.Area, false))
+			ag := b.agentFor("decide", t.Area, "")
+			if ag.Interface != "" { // it has no tools to read Jira with
+				ag = defaultAgents[defaultUse.Decide]
+			}
+			go b.checkJira(ag, t.ID, t.Title, dir, t.Jira, b.mcpFor(t.Area, false))
 		}
 	}
 	pages := taskPulls(t)

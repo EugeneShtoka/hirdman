@@ -78,8 +78,9 @@ files the roadmap run reads; unset is `roadmap.md`, `TODO.md` and the like, `[]`
 each a `prompt`, or `builtin = "roadmap"`; unset is the roadmap run, `[]` no brief; a prompt's `agent` overrides the
 area's `use.headless`), `mcp`, `feeds`, `briefEvery`, `issueUrl`, `prUrl`, `use` (the area's own `[use]` picks).
 
-Agents are `[agents.<name>]` entries of `kind = "claude-code"` (Claude Code, the only kind yet) with a `command` (default
-`claude`) and a `model` (its `--model`). `[use]` picks one per job: `session` (the sessions the buttons open: code
+Agents are `[agents.<name>]` entries of `kind = "claude-code"` (Claude Code) with a `command` (default
+`claude`) and a `model` (its `--model`), or entries with an `interface` and a `model`: a model called over HTTP, which
+only answers the decisions' `model` tier (see [Model interfaces](#model-interfaces)). `[use]` picks one per job: `session` (the sessions the buttons open: code
 investigation and implementation), `headless` (brief runs, a new task's prep, a Jira update's refresh of its task, the
 triage of an untracked ticket) and `decide` (the light headless jobs: the decisions' `model` tier, the Jira check of a
 closed task). Built in,
@@ -112,6 +113,50 @@ update-needs-agent = { by = ["model", "agent"] } # a Jira feed line on a tracked
 close-on-merge = { by = ["parse", "model"] }     # merged pull requests: done, or still waiting for more than them
 triage = { by = ["model", "agent"] }             # an untracked ticket in a feed: dropped, or the agent looks it up in Jira
 ```
+
+### Model interfaces
+
+An interface is how to call a model over HTTP, a TOML file. Three generic protocols are built in (`interfaces/` in this
+repo): `openai-chat` (OpenAI Chat Completions, which most services and local servers speak), `openai-responses` and
+`anthropic-messages`. Your own go in `interfaces/<name>.toml` next to `config.toml`: a service that speaks one of those
+names it as its `protocol` and gives its `url`, and anything else describes its call in full. An interface's API key is
+kept in the system keyring (Secret Service, `service hirdman provider <name>`), stored from the settings page's API keys,
+never in a file. A decide agent on an interface takes the decisions' `model` tier from Haiku; a closed task's Jira check,
+which needs tools, stays on Haiku.
+
+```toml
+# ~/.config/hirdman/interfaces/defapi.toml
+protocol = "openai-chat"
+url = "https://api.defapi.org/v1/chat/completions"
+```
+
+A full one, TypeSafe's [Jev](https://docs.typesafe.ai/models), a decision model that answers a choice with its confidence:
+
+```toml
+# ~/.config/hirdman/interfaces/typesafe.toml
+url = "https://api.typesafe.ai/v1/systemone"
+headers = { Authorization = "Bearer {key}" }   # {key}: the interface's key, from the keyring
+
+[decide]
+# A JSON template: {model}, {prompt} (the question as the model tier's prompt), {question} (the question alone),
+# {options}, {criteria} (each option to null), {task} and {context} are JSON values.
+body = '{"model": {model}, "state": {"task": {task}, "context": {context}}, "questions": {"q": {"type": "choice", "instructions": {question}, "criteria": {criteria}}}}'
+# Paths into the reply: .key, [n] ([-1] is the last), [field=value] (the first item whose field is value).
+answer = "answers.q.choice"         # the answer as such, and its confidence;
+confidence = "answers.q.confidence"
+# or text = "choices[0].message.content": a reply holding the JSON answer {prompt} asks for.
+```
+
+```toml
+[agents.jev]
+interface = "typesafe"
+model = "jev-latest"
+
+[use]
+decide = "jev"
+```
+
+An answer below 0.7 confidence counts as unsure, as Haiku's does.
 
 `[mcp.<name>]` is an MCP server: a stdio `command` (with `args`), or an HTTP `url`. An area's `mcp` lists the servers its
 agents (sessions, Jira updates, triage, its brief runs) get, and only those (`--mcp-config` with `--strict-mcp-config`);

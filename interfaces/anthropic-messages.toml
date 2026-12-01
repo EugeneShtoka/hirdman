@@ -1,0 +1,7 @@
+# Anthropic Messages: Anthropic's, and proxies that speak it (defapi, LiteLLM, ...).
+url = "https://api.anthropic.com/v1/messages"
+headers = { x-api-key = "{key}", anthropic-version = "2023-06-01" }
+
+[decide]
+body = '{"model": {model}, "max_tokens": 1024, "messages": [{"role": "user", "content": {prompt}}]}'
+text = "content[type=text].text"

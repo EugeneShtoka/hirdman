@@ -1,0 +1,9 @@
+# OpenAI Chat Completions: OpenAI's, and the protocol most services and local servers speak (OpenRouter, defapi, Ollama,
+# vLLM, llama.cpp, LM Studio, Groq, ...). For one of those, an interfaces/<name>.toml with protocol = "openai-chat" and
+# its url.
+url = "https://api.openai.com/v1/chat/completions"
+headers = { Authorization = "Bearer {key}" }
+
+[decide]
+body = '{"model": {model}, "messages": [{"role": "user", "content": {prompt}}]}'
+text = "choices[0].message.content"

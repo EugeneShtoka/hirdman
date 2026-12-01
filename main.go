@@ -34,7 +34,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,20 +159,21 @@ type Board struct {
 	terminal []string // HIRDMAN_TERMINAL: a [hosts] name, or a command line; empty is the wezterm mux
 	window   bool     // wezterm: a session gets its own window, not a tab
 	selfURL  string
-	triage   chan struct{}     // one Jira triage at a time
-	prepping sync.Mutex        // one task preprocessing at a time, see prep
-	wake     chan struct{}     // nudges scheduleBrief out of its sleep
-	rerun    map[string]bool   // area ids to brief now: the board's button, or a brief that ran while kith was down
-	ghETag   string            // pollGitHub's own: the ETag of its last notifications answer
-	ghOwn    string            // pollOwn's own: the ETag of its last events answer
-	ghLogin  string            // the gh user, read once by pollOwn
-	clean    bool              // HIRDMAN_CLEAN_MERGED
-	jira     bool              // HIRDMAN_JIRA_UPDATES
-	areas    []Area            // config.toml's, parsed
-	conf     Config            // config.toml as read, which the settings page edits
-	confPath string            // HIRDMAN_CONFIG
-	env      map[string]string // the service's env, before config.toml; a setting it has wins over the file
-	restart  chan struct{}     // a saved setting: main restarts the board to apply it
+	triage   chan struct{}        // one Jira triage at a time
+	prepping sync.Mutex           // one task preprocessing at a time, see prep
+	wake     chan struct{}        // nudges scheduleBrief out of its sleep
+	rerun    map[string]bool      // area ids to brief now: the board's button, or a brief that ran while kith was down
+	ghETag   string               // pollGitHub's own: the ETag of its last notifications answer
+	ghOwn    string               // pollOwn's own: the ETag of its last events answer
+	ghLogin  string               // the gh user, read once by pollOwn
+	clean    bool                 // HIRDMAN_CLEAN_MERGED
+	jira     bool                 // HIRDMAN_JIRA_UPDATES
+	areas    []Area               // config.toml's, parsed
+	conf     Config               // config.toml as read, which the settings page edits
+	confPath string               // HIRDMAN_CONFIG
+	ifaces   map[string]Interface // the interfaces, built in and the user's, see loadInterfaces
+	env      map[string]string    // the service's env, before config.toml; a setting it has wins over the file
+	restart  chan struct{}        // a saved setting: main restarts the board to apply it
 
 	asks map[string]chan map[string]string // task id -> its session's waiting question, which takes Eugene's answers
 }
@@ -274,12 +275,129 @@ func (b *Board) mcpFor(area string, session bool) []string {
 	return b.mcpFlags(names, session)
 }
 
-// Agent is one [agents.<name>]: kind "claude-code", the only kind yet, is Claude Code, run as Command (empty is claude) on
-// Model (its --model; empty is its own default).
+// Agent is one [agents.<name>]: kind "claude-code" is Claude Code, run as Command (empty is claude) on Model (its --model;
+// empty is its own default). Or Interface, one of the board's interfaces (see Interface), is a model called over HTTP on
+// Model, which answers the decisions' model tier only (use.decide).
 type Agent struct {
-	Kind    string `toml:"kind"`
-	Command string `toml:"command,omitempty"`
-	Model   string `toml:"model,omitempty"`
+	Kind      string `toml:"kind,omitempty"`
+	Command   string `toml:"command,omitempty"`
+	Model     string `toml:"model,omitempty"`
+	Interface string `toml:"interface,omitempty"`
+}
+
+// Interface is one way to call a model over HTTP, a TOML file: the built-in ones (interfaces/, the generic protocols), and
+// the user's, interfaces/<name>.toml next to config.toml, each over the built-in one its Protocol names, if any. URL is
+// POSTed with Headers, where {key} is the interface's API key, from the keyring (see keyringKey). Decide is how a decision
+// goes: Body, a JSON template whose {model}, {prompt} (the question as the model tier's prompt), {question} (the question
+// alone), {options}, {criteria} (each option to null), {task} and {context} are JSON values; then either Text, the path
+// (see jsonPath) to a reply holding the JSON answer the prompt asks for, or Answer and Confidence, the paths to an answer
+// the model gives as such.
+type Interface struct {
+	Protocol string            `toml:"protocol"`
+	URL      string            `toml:"url"`
+	Headers  map[string]string `toml:"headers"`
+	Decide   struct {
+		Body       string `toml:"body"`
+		Text       string `toml:"text"`
+		Answer     string `toml:"answer"`
+		Confidence string `toml:"confidence"`
+	} `toml:"decide"`
+}
+
+//go:embed interfaces/*.toml
+var builtinInterfaces embed.FS
+
+// keyed reports whether i sends an API key.
+func (i *Interface) keyed() bool {
+	return slices.ContainsFunc(slices.Collect(maps.Values(i.Headers)), func(h string) bool { return strings.Contains(h, "{key}") })
+}
+
+// loadInterfaces reads the built-in interfaces, then the user's in dir ("" for none), each over the built-in one its protocol names.
+func loadInterfaces(dir string) (map[string]Interface, error) {
+	builtin, ifaces := map[string]Interface{}, map[string]Interface{}
+	files, _ := fs.Glob(builtinInterfaces, "interfaces/*.toml") // the pattern is fixed
+	var user []string
+	if dir != "" {
+		user, _ = filepath.Glob(filepath.Join(dir, "*.toml")) // the only error is a bad pattern
+	}
+	for n, f := range slices.Concat(files, user) {
+		read := os.ReadFile
+		if n < len(files) {
+			read = builtinInterfaces.ReadFile
+		}
+		data, err := read(f)
+		if err != nil {
+			return nil, fmt.Errorf("loadInterfaces: %w", err)
+		}
+		i, err := parseInterface(string(data), builtin)
+		if err != nil {
+			return nil, fmt.Errorf("loadInterfaces: %s: %w", f, err)
+		}
+		name := strings.TrimSuffix(filepath.Base(f), ".toml")
+		if n < len(files) {
+			builtin[name] = i
+		}
+		ifaces[name] = i
+	}
+	return ifaces, nil
+}
+
+// parseInterface reads one interface file, over the one of builtin its protocol names.
+func parseInterface(data string, builtin map[string]Interface) (Interface, error) {
+	var i Interface
+	if _, err := toml.Decode(data, &i); err != nil {
+		return i, fmt.Errorf("parseInterface: %w", err)
+	}
+	if i.Protocol != "" {
+		base, ok := builtin[i.Protocol]
+		if !ok {
+			return i, fmt.Errorf("no built-in protocol %q", i.Protocol)
+		}
+		i, i.Headers = base, maps.Clone(base.Headers)
+	}
+	md, err := toml.Decode(data, &i)
+	switch {
+	case err != nil:
+		return i, fmt.Errorf("parseInterface: %w", err)
+	case len(md.Undecoded()) > 0:
+		return i, fmt.Errorf("unknown key %s", md.Undecoded()[0])
+	case i.URL == "" || i.Decide.Body == "" || (i.Decide.Text == "") == (i.Decide.Answer == ""):
+		return i, errors.New("want a url, a decide body, and its text or answer path")
+	}
+	return i, nil
+}
+
+// keyringKey is interface name's API key, from the Secret Service keyring (service hirdman, provider name).
+func keyringKey(name string) (string, error) {
+	key, err := runCmd([]string{"secret-tool", "lookup", "service", "hirdman", "provider", name})
+	if err != nil || key == "" {
+		return "", fmt.Errorf("keyringKey: no key for %s in the keyring; store it on the settings page", name)
+	}
+	return key, nil
+}
+
+// handleKey stores the API key sent ({"key": ...}) for interface {name} in the keyring; it is never sent back.
+func (b *Board) handleKey(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if i, ok := b.ifaces[name]; !ok || !i.keyed() {
+		writeJSON(w, 404, map[string]string{"error": "no interface " + name + " that takes a key"})
+		return
+	}
+	var body struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Key) == "" {
+		writeJSON(w, 400, map[string]string{"error": "want {\"key\": ...}"})
+		return
+	}
+	//nolint:gosec // name is one of the board's interfaces
+	cmd := exec.CommandContext(r.Context(), "secret-tool", "store", "--label", "hirdman: "+name, "service", "hirdman", "provider", name)
+	cmd.Stdin = strings.NewReader(strings.TrimSpace(body.Key))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": fmt.Sprintf("handleKey: %v: %s", err, out)})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // argv is a's command line for a job's flags.
@@ -2178,6 +2296,7 @@ func (b *Board) routes() *http.ServeMux {
 	mux.HandleFunc("POST /mcp", b.handleMCP)
 	mux.HandleFunc("GET /api/settings", b.handleSettings)
 	mux.HandleFunc("PUT /api/settings", b.handleSaveSettings)
+	mux.HandleFunc("PUT /api/keys/{name}", b.handleKey)
 	return mux
 }
 
@@ -2209,6 +2328,9 @@ func main() { //nolint:funlen // one setup step after another
 	}
 	if slices.Equal(b.terminal, []string{"wezterm"}) {
 		b.terminal = nil
+	}
+	if b.ifaces, err = loadInterfaces(filepath.Join(filepath.Dir(confPath), "interfaces")); err != nil {
+		log.Fatal(err)
 	}
 	if b.areas, err = b.checkConfig(&conf); err != nil {
 		log.Fatalf("%s: %v", confPath, err)
@@ -2370,7 +2492,14 @@ func (b *Board) handleSettings(w http.ResponseWriter, r *http.Request) {
 		now[k], env[k] = os.Getenv(k), b.env[k]
 	}
 	now["HIRDMAN_ADDR"], env["HIRDMAN_ADDR"] = os.Getenv("HIRDMAN_ADDR"), b.env["HIRDMAN_ADDR"]
-	writeJSON(w, 200, map[string]any{"settings": now, "env": env})
+	keys := map[string]bool{} // interface -> its key is in the keyring
+	for name, i := range b.ifaces {
+		if i.keyed() {
+			_, err := keyringKey(name)
+			keys[name] = err == nil
+		}
+	}
+	writeJSON(w, 200, map[string]any{"settings": now, "env": env, "keys": keys})
 }
 
 // handleSaveSettings writes the settings and areas sent ({"HIRDMAN_...": value, "HIRDMAN_AREAS": a JSON list}) over
@@ -2459,11 +2588,6 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 			return nil, fmt.Errorf("hosts.%s: needs spawn, alive, send and kill", name)
 		}
 	}
-	for name, a := range c.Agents {
-		if a.Kind != "claude-code" {
-			return nil, fmt.Errorf("agents.%s: kind %q, want claude-code", name, a.Kind)
-		}
-	}
 	unknown := func(name string) bool {
 		_, ok := c.Agents[name]
 		_, def := defaultAgents[name]
@@ -2484,6 +2608,9 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 			}
 		}
 	}
+	if err := checkAgents(c, uses, b.ifaces); err != nil {
+		return nil, err
+	}
 	if err := checkDecisions(c); err != nil {
 		return nil, err
 	}
@@ -2492,6 +2619,24 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 		return nil, err
 	}
 	return areas, checkMCP(c, areas)
+}
+
+// checkAgents refuses an agent that is neither claude-code nor on one of ifaces, and one on an interface anywhere but
+// use.decide: it has no tools to work with.
+func checkAgents(c *Config, uses map[string]Use, ifaces map[string]Interface) error {
+	for name, a := range c.Agents {
+		if _, ok := ifaces[a.Interface]; a.Interface == "" && a.Kind != "claude-code" || a.Interface != "" && (a.Kind != "" || !ok) {
+			return fmt.Errorf("agents.%s: want kind = \"claude-code\", or the interface of one of %s", name, slices.Sorted(maps.Keys(ifaces)))
+		}
+	}
+	for where, u := range uses {
+		for _, name := range []string{u.Session, u.Headless} {
+			if c.Agents[name].Interface != "" {
+				return fmt.Errorf("%s: agent %q is a model on an interface, it only decides", where, name)
+			}
+		}
+	}
+	return nil
 }
 
 // checkDecisions refuses a [decisions] question or tier there is none of, and the agent tier for a question no agent takes.
