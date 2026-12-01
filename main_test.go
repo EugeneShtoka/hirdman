@@ -1699,7 +1699,8 @@ resume = ["again", "{id}"]`
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &Board{ifaces: ifaces, home: dir, selfURL: "http://board", terminal: []string{"sh", "-c", `"$@"`, "sh"}}
+	// The terminal drops the session's `zsh -lic <script>` wrapper: the nix build sandbox has no zsh.
+	b := &Board{ifaces: ifaces, home: dir, selfURL: "http://board", terminal: []string{"sh", "-c", `shift 3; exec "$@"`, "sh"}}
 	ag := Agent{Interface: "sh"}
 	if s, text := b.runAgent(ag, dir, "hi", mcpSet{}, false); s != "ok" || text != "hi|" {
 		t.Errorf("run = %s %q, want ok and only the prompt", s, text)
