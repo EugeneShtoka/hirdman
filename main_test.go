@@ -332,7 +332,7 @@ func TestSessionHost(t *testing.T) {
 	if _, err := b.checkConfig(&b.conf); err != nil {
 		t.Fatalf("checkConfig(fake host) = %v", err)
 	}
-	pane, err := b.spawnSession(Agent{Command: "agent"}, dir, "t1", "s1", "do it")
+	pane, err := b.spawnSession(Agent{Command: "agent"}, dir, "t1", "s1", launch{prompt: "do it"})
 	if err != nil || pane != "s1-id" {
 		t.Fatalf("spawnSession = %q, %v; want the id the host printed", pane, err)
 	}
@@ -365,7 +365,7 @@ func TestSpawnSessionTerminal(t *testing.T) {
 	dir := t.TempDir()
 	// The terminal gets the session as its argv, run in the task's folder.
 	b := &Board{selfURL: "http://board", terminal: []string{"sh", "-c", `printf '%s\n' "$PWD" "$@" > args.tmp && mv args.tmp args`, "sh"}}
-	pane, err := b.spawnSession(defaultAgents["opus"], dir, "t'1", "s1", "--session-id", "u1", "do it")
+	pane, err := b.spawnSession(defaultAgents["opus"], dir, "t'1", "s1", launch{id: "u1", prompt: "do it"})
 	if err != nil || pane != "" {
 		t.Fatalf("spawnSession = %q, %v; want no pane, no error", pane, err)
 	}
@@ -378,9 +378,9 @@ func TestSpawnSessionTerminal(t *testing.T) {
 	}
 	// Its questions, API errors and exits go to the board: the hooks post them to the task, its id escaped out of the shell quotes,
 	// and with them its remote-control id.
-	session := `[{"hooks":[{"command":"curl -s -X POST 'http://board/api/tasks/t%271/session' -H 'Content-Type: application/json' --data-binary @- -H \"Hirdman-Remote: $CLAUDE_CODE_BRIDGE_SESSION_ID\"","type":"command"}]}]`
-	settings := `{"hooks":{"PreToolUse":[{"hooks":[{"command":"curl -s -X POST 'http://board/api/tasks/t%271/ask' -H 'Content-Type: application/json' --data-binary @-","timeout":86400,"type":"command"}],"matcher":"AskUserQuestion"}],` +
-		`"SessionEnd":` + session + `,"Stop":` + session + `,"StopFailure":` + session + `}}`
+	session := `[{"hooks":[{"type":"command","command":"curl -s -X POST 'http://board/api/tasks/t%271/session' -H 'Content-Type: application/json' --data-binary @- -H \"Hirdman-Remote: $CLAUDE_CODE_BRIDGE_SESSION_ID\""}]}]`
+	settings := `{"hooks":{"PreToolUse":[{"matcher":"AskUserQuestion","hooks":[{"type":"command","command":"curl -s -X POST 'http://board/api/tasks/t%271/ask' -H 'Content-Type: application/json' --data-binary @-","timeout":86400}]}],` +
+		`"Stop":` + session + `,"StopFailure":` + session + `,"SessionEnd":` + session + `}}`
 	want := dir + "\nzsh\n-lic\nexec \"$0\" \"$@\"\nclaude\n--permission-mode\nauto\n--remote-control\ns1\n-n\ns1\n--settings\n" + settings + "\n--model\nopus\n--session-id\nu1\ndo it\n"
 	if string(out) != want {
 		t.Errorf("terminal got\n%s\nwant\n%s", out, want)
@@ -574,7 +574,7 @@ func TestUpdateKeepsSession(t *testing.T) {
 	dir := t.TempDir()
 	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir}
 	b.st.Tasks = map[string]*Task{"a": {ID: "a", Job: &Job{Action: "update", Status: "running", SessionID: "id-a"}}}
-	b.run(Agent{Command: "true"}, "a", dir, "update", "x", &Job{Action: "act", Status: "ok", Session: "a-act", Pane: "7", SessionID: "id-a", Rules: []string{"act"}}, nil)
+	b.run(Agent{Command: "true"}, "a", dir, "update", "x", &Job{Action: "act", Status: "ok", Session: "a-act", Pane: "7", SessionID: "id-a", Rules: []string{"act"}}, mcpSet{})
 	if j := b.st.Tasks["a"].Job; j.Status == "running" || j.Session != "a-act" || j.Pane != "7" || j.SessionID != "id-a" || !slices.Equal(j.Rules, []string{"act"}) {
 		t.Errorf("job after the update = %+v, want it ended, still on session a-act in pane 7 with id-a", j)
 	}
@@ -634,7 +634,7 @@ func TestCreatePreps(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agent"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, conf: Config{Agents: map[string]Agent{"opus": {Kind: "claude-code", Command: filepath.Join(dir, "agent")}}}, areas: []Area{{ID: "work", Name: "Work", Dir: dir}}}
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, conf: Config{Agents: map[string]Agent{"opus": {Command: filepath.Join(dir, "agent")}}}, areas: []Area{{ID: "work", Name: "Work", Dir: dir}}}
 	b.st.Tasks = map[string]*Task{}
 	mux := b.routes()
 	for _, path := range []string{"/api/tasks/brief", "/api/tasks/brief", "/api/tasks/mine?actor=eugene"} {
@@ -1538,23 +1538,23 @@ func TestCheckMCP(t *testing.T) {
 
 	// An area gets exactly its servers; none listed is the folder's own config, [] is no server at all.
 	b.conf, b.areas = ok, ok.Areas
-	if f := b.mcpFor("work", false); len(f) != 3 || f[0] != "--strict-mcp-config" || f[1] != "--mcp-config" ||
-		f[2] != `{"mcpServers":{"atlassian":{"type":"http","url":"https://mcp.example/mcp"},"kith":{"type":"stdio","command":"kith-mcp"}}}` {
-		t.Errorf("mcpFor(work) = %q", f)
+	if f := b.mcpFor("work", false); f != (mcpSet{`{"mcpServers":{"atlassian":{"type":"http","url":"https://mcp.example/mcp"},"kith":{"type":"stdio","command":"kith-mcp"}}}`, true}) {
+		t.Errorf("mcpFor(work) = %+v", f)
 	}
-	if f := b.mcpFlags([]string{}, false); len(f) != 3 || f[2] != `{"mcpServers":{}}` {
-		t.Errorf("mcpFlags([]) = %q, want strict with no servers", f)
+	if f := b.mcpFlags([]string{}, false); f != (mcpSet{`{"mcpServers":{}}`, true}) {
+		t.Errorf("mcpFlags([]) = %+v, want only no servers", f)
 	}
-	if f := b.mcpFor("none", false); f != nil {
-		t.Errorf("mcpFor(none) = %q, want no flags", f)
+	if f := b.mcpFor("none", false); f != (mcpSet{}) {
+		t.Errorf("mcpFor(none) = %+v, want none", f)
 	}
 	// A session gets the board's own server on top: alone, and not strict, beside the folder's own config.
 	b.selfURL = "http://board"
-	if f := b.mcpFor("none", true); len(f) != 2 || f[0] != "--mcp-config" || f[1] != `{"mcpServers":{"hirdman":{"type":"http","url":"http://board/mcp"}}}` {
-		t.Errorf("mcpFor(none, session) = %q", f)
+	hirdman := `{"mcpServers":{"hirdman":{"type":"http","url":"http://board/mcp"}}}`
+	if f := b.mcpFor("none", true); f != (mcpSet{hirdman, false}) {
+		t.Errorf("mcpFor(none, session) = %+v", f)
 	}
-	if f := b.mcpFlags([]string{}, true); len(f) != 3 || f[0] != "--strict-mcp-config" || f[2] != `{"mcpServers":{"hirdman":{"type":"http","url":"http://board/mcp"}}}` {
-		t.Errorf("mcpFlags([], session) = %q", f)
+	if f := b.mcpFlags([]string{}, true); f != (mcpSet{hirdman, true}) {
+		t.Errorf("mcpFlags([], session) = %+v", f)
 	}
 }
 
@@ -1617,7 +1617,7 @@ func TestPollFeed(t *testing.T) {
 // A job runs on its run's agent, else its area's [use], else the board's, else the built-in one; config.toml's [agents]
 // add to and override the built-in ones, and a name in no [agents], or another kind, is refused.
 func TestAgentFor(t *testing.T) {
-	fast := Agent{Kind: "claude-code", Model: "sonnet"}
+	fast := Agent{Model: "sonnet"}
 	ifaces, err := loadInterfaces("")
 	if err != nil {
 		t.Fatal(err)
@@ -1644,10 +1644,10 @@ func TestAgentFor(t *testing.T) {
 		{Use: Use{Session: "nope"}},
 		{Areas: []Area{{ID: "w", Dir: "/", Use: Use{Decide: "nope"}}}},
 		{Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "nope"}}}}},
-		{Agents: map[string]Agent{"x": {Kind: "cli"}}},
+		{Agents: map[string]Agent{"x": {Interface: "cli"}}},
 		{Agents: map[string]Agent{"m": {Interface: "nope"}}},
-		{Agents: map[string]Agent{"m": {Kind: "claude-code", Interface: "openai-chat"}}},
 		{Agents: map[string]Agent{"m": {Interface: "openai-chat"}}, Use: Use{Headless: "m"}},
+		{Agents: map[string]Agent{"m": {Interface: "openai-chat"}}, Use: Use{Session: "m"}},
 		{Agents: map[string]Agent{"m": {Interface: "openai-chat"}}, Areas: []Area{{ID: "w", Dir: "/", Runs: []Run{{Prompt: "p", Agent: "m"}}}}},
 	} {
 		if _, err := b.checkConfig(&c); err == nil {
@@ -1684,11 +1684,71 @@ func TestLoadInterfaces(t *testing.T) {
 	if d := ifaces["defapi"]; d.URL != "https://api.defapi.org/api/v1/chat/completions" || d.Decide != ifaces["openai-chat"].Decide || !d.keyed() {
 		t.Errorf("defapi = %+v, want openai-chat at its own url", d)
 	}
-	for _, bad := range []string{`protocol = "defapi"`, `url = "x"` + "\nbodyy = 1", `url = "x"`} {
+	if c := ifaces["claude-code"]; !c.does("session") || !c.does("headless") || !c.does("decide") || c.keyed() {
+		t.Errorf("built-in claude-code = %+v", c)
+	}
+	for _, bad := range []string{`protocol = "defapi"`, `url = "x"` + "\nbodyy = 1", `url = "x"`, `command = "x"`,
+		`command = "x"` + "\n[run]\nargv = [\"x\"]\noutput = \"json\"", `command = "x"` + "\n[session]\nargv = [\"x\"]\nremoteEnv = \"$(rm)\""} {
 		write("bad", bad)
 		if _, err := loadInterfaces(dir); err == nil {
 			t.Errorf("loadInterfaces took %q", bad)
 		}
+	}
+}
+
+// A CLI interface of the user's: its run's argv gets the flags that apply and none that don't, its text output is the
+// result, a failing exit fails the run, it answers decisions without tools, and its session has no hooks of its own.
+func TestCLIInterface(t *testing.T) {
+	dir := t.TempDir()
+	run := `[ "$2" != --no-tools ] || exec printf '{"answer":"note","why":"w","confidence":1}'; printf '%s|' "$@"; [ "$1" != fail ] || exit 3`
+	conf := `command = "sh"
+model = ["-m", "{model}"]
+noTools = ["--no-tools"]
+mcp = ["--mcp", "{mcpConfig}"]
+[run]
+argv = ["{command}", "` + dir + `/run", "{prompt}", "{noTools}", "{model}", "{mcp}"]
+output = "text"
+[session]
+argv = ["{command}", "` + dir + `/session", "{session}", "{model}", "{prompt}"]
+start = ["new", "{id}"]
+resume = ["again", "{id}"]`
+	for name, data := range map[string]string{"sh.toml": conf, "run": run, "session": `printf '%s\n' "$@" > "${0%/*}/args"`} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ifaces, err := loadInterfaces(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Board{ifaces: ifaces, home: dir, selfURL: "http://board", terminal: []string{"sh", "-c", `"$@"`, "sh"}}
+	ag := Agent{Interface: "sh"}
+	if s, text := b.runAgent(ag, dir, "hi", mcpSet{}, false); s != "ok" || text != "hi|" {
+		t.Errorf("run = %s %q, want ok and only the prompt", s, text)
+	}
+	ag.Model = "m1"
+	if s, text := b.runAgent(ag, dir, "hi", mcpSet{config: "{}"}, false); s != "ok" || text != "hi|-m|m1|--mcp|{}|" {
+		t.Errorf("run with a model and servers = %s %q", s, text)
+	}
+	if s, text := b.runAgent(ag, dir, "fail", mcpSet{}, false); s != "failed" || !strings.Contains(text, "exit status 3") {
+		t.Errorf("failing run = %s %q, want failed", s, text)
+	}
+	b.conf = Config{Agents: map[string]Agent{"m": ag}, Use: Use{Decide: "m"}}
+	if d := b.decide("update-needs-agent", &Task{ID: "a"}, "BE-1 moved"); d.Answer != "note" || d.Tier != "model" {
+		t.Errorf("decide = %+v, want note by the model", d)
+	}
+	if _, err = b.spawnSession(ag, dir, "a", "s1", launch{id: "u1", resume: true, prompt: "go on"}); err != nil {
+		t.Fatal(err)
+	}
+	var out []byte
+	for range 100 {
+		if out, err = os.ReadFile(filepath.Join(dir, "args")); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if string(out) != "again\nu1\n-m\nm1\ngo on\n" {
+		t.Errorf("session argv tail = %q, want it resumed on its model with the prompt", out)
 	}
 }
 
@@ -1853,7 +1913,7 @@ func fakeModel(t *testing.T, dir, answer string) Agent {
 	if err := os.WriteFile(filepath.Join(dir, "model"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return Agent{Kind: "claude-code", Command: filepath.Join(dir, "model"), Model: "haiku"}
+	return Agent{Command: filepath.Join(dir, "model"), Model: "haiku"}
 }
 
 // A decision goes down its chain until a tier is sure; a model that fails or is unsure passes it on, and past the last
@@ -1894,7 +1954,7 @@ func TestDecide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"\n--tools\n\n--strict-mcp-config\n", "\n--model\nhaiku\n", "Context: BE-1 commented by Ann"} {
+	for _, want := range []string{"\n--strict-mcp-config\n--tools\n\n--model\nhaiku\n", "Context: BE-1 commented by Ann"} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("model argv %q lacks %q", args, want)
 		}
@@ -1911,7 +1971,7 @@ func TestOnUpdate(t *testing.T) {
 	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, home: dir, areas: []Area{{ID: "work", Dir: dir}}}
 	for _, c := range []struct{ answer, job string }{{"note", ""}, {"agent", "update"}} {
 		b.conf = Config{Agents: map[string]Agent{"haiku": fakeModel(t, dir, `{"answer":"`+c.answer+`","why":"w","confidence":1}`),
-			"opus": {Kind: "claude-code", Command: filepath.Join(dir, "opus")}}}
+			"opus": {Command: filepath.Join(dir, "opus")}}}
 		b.st.Tasks = map[string]*Task{"a": {ID: "a", Area: "work", Status: "todo", Jira: []string{"BE-1"}}}
 		b.onUpdate("a", "BE-1 moved")
 		b.mu.Lock()
@@ -1958,7 +2018,7 @@ func TestTriageKey(t *testing.T) {
 		{`{"answer":"drop","why":"maybe","confidence":0.3}`, "BE-1: triage: agent (agent)", true},
 	} {
 		_ = os.Remove(filepath.Join(dir, "ran"))
-		b.conf = Config{Agents: map[string]Agent{"haiku": fakeModel(t, dir, c.model), "opus": {Kind: "claude-code", Command: filepath.Join(dir, "opus")}}}
+		b.conf = Config{Agents: map[string]Agent{"haiku": fakeModel(t, dir, c.model), "opus": {Command: filepath.Join(dir, "opus")}}}
 		b.triageKey(area, "BE-1", "BE-1 moved by Ann")
 		_, err := os.Stat(filepath.Join(dir, "ran"))
 		if log := b.st.Log[len(b.st.Log)-1].Text; !strings.HasPrefix(log, c.log) || (err == nil) != c.ran {

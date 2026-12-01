@@ -257,7 +257,7 @@ commented on or is blocked by), add it to the board with area %[4]q, in the brie
   curl -s -X PUT %[2]s/api/tasks/<slug> -H 'Content-Type: application/json' -d '{...}'
 with the whole story in summary, jira, jiraStatus, and messages when chat is involved. Otherwise change nothing.
 Never send messages and never change Jira. Your final message is one line: what you decided and why.`, key, b.selfURL, update, area.ID)
-	status, text := runAgent(b.agentFor("headless", area.ID, ""), area.Dir, prompt, b.mcpFlags(area.MCP, false)...)
+	status, text := b.runAgent(b.agentFor("headless", area.ID, ""), area.Dir, prompt, b.mcpFlags(area.MCP, false), false)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.logf("triage", "%s: %s; agent (%s): %s", key, d, status, text)
@@ -297,8 +297,8 @@ func (b *Board) scheduleBrief() {
 // runs failed.
 func (b *Board) runBriefs(due []string) {
 	status := map[string]string{}
-	run := func(ag Agent, kind, dir, prompt string, flags []string, ids ...string) {
-		s, text := runAgent(ag, dir, prompt, flags...)
+	run := func(ag Agent, kind, dir, prompt string, mcp mcpSet, ids ...string) {
+		s, text := b.runAgent(ag, dir, prompt, mcp, false)
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.logf(kind, "%s: %s", s, text)
@@ -328,7 +328,7 @@ func (b *Board) runBriefs(due []string) {
 		}
 	}
 	if prompt, ids := b.roadmapPrompt(roadmap); prompt != "" {
-		run(b.agentFor("headless", "", ""), "roadmap", b.home, prompt, nil, ids...)
+		run(b.agentFor("headless", "", ""), "roadmap", b.home, prompt, mcpSet{}, ids...)
 	}
 
 	b.mu.Lock()
@@ -1046,9 +1046,12 @@ Context: %s
 Reply with only a JSON object: {"answer": one of %s, or "unsure", "why": "<one short line>", "confidence": <0 to 1>}`,
 		qu.ask, task, cmp.Or(context, "none"), opts)
 	ag := b.agentFor("decide", t.Area, "")
+	i, err := b.iface(&ag)
+	if err != nil {
+		return "", "", fmt.Errorf("askModel: %w", err)
+	}
 	var text string
-	if ag.Interface != "" {
-		i := b.ifaces[ag.Interface]
+	if i.URL != "" {
 		vars := map[string]any{"model": ag.Model, "prompt": prompt, "question": qu.ask, "options": qu.opts, "task": json.RawMessage(task),
 			"context": cmp.Or(context, "none")}
 		criteria := map[string]any{}
@@ -1056,19 +1059,20 @@ Reply with only a JSON object: {"answer": one of %s, or "unsure", "why": "<one s
 			criteria[o] = nil // the question says what each means
 		}
 		vars["criteria"] = criteria
-		reply, err := callInterface(ag.Interface, &i, vars)
+		reply, err := callInterface(ag.Interface, i, vars)
 		if err != nil {
 			return "", "", fmt.Errorf("askModel: %w", err)
 		}
 		if i.Decide.Answer != "" {
-			return directAnswer(&i, reply)
+			return directAnswer(i, reply)
 		}
 		if text, err = jsonString(reply, i.Decide.Text); err != nil {
 			return "", "", fmt.Errorf("askModel: %w", err)
 		}
 	} else {
 		var status string
-		if status, text = runAgent(ag, b.home, prompt, "--tools", "", "--strict-mcp-config"); status != "ok" {
+		// No tools, and no MCP servers.
+		if status, text = b.runAgent(ag, b.home, prompt, mcpSet{only: true}, true); status != "ok" {
 			return "", "", fmt.Errorf("askModel: %s", text)
 		}
 	}
@@ -1262,7 +1266,7 @@ func (b *Board) doneNow(t *Task) {
 			b.note(t, "board", "qa", "No Jira check: "+err.Error())
 		} else {
 			ag := b.agentFor("decide", t.Area, "")
-			if ag.Interface != "" { // it has no tools to read Jira with
+			if i, err := b.iface(&ag); err != nil || !i.does("headless") { // it has no tools to read Jira with
 				ag = defaultAgents[defaultUse.Decide]
 			}
 			go b.checkJira(ag, t.ID, t.Title, dir, t.Jira, b.mcpFor(t.Area, false))
@@ -1287,8 +1291,8 @@ func (b *Board) doneNow(t *Task) {
 
 // checkJira runs once a task is done: a run of agent ag in the task's folder (dir) reads each of its Jira keys live and
 // moves one still before QA on, the way the qa action does, noting on task id what it found. It leaves the task's
-// session alone, so a session that closed its own task keeps working. flags are the agent's, its MCP servers.
-func (b *Board) checkJira(ag Agent, id, title, dir string, keys []string, flags []string) {
+// session alone, so a session that closed its own task keeps working. mcp is the agent's MCP servers.
+func (b *Board) checkJira(ag Agent, id, title, dir string, keys []string, mcp mcpSet) {
 	prompt := fmt.Sprintf(`The task %[1]q on Eugene's Hirdman board (%[2]s) was just closed as done. Nobody is watching this run.
 
 Its Jira tickets should have moved on with it. Read the status of each in Jira now: %[3]s. One still before QA
@@ -1298,7 +1302,7 @@ Then record each key's status now:
   curl -s -X PUT %[2]s/api/tasks/%[4]s -H 'Content-Type: application/json' -d '{"jiraStatus": {"<KEY>": "<status now>"}}'
 Your final message goes into the task's history as is: one line per key, its status and whether you moved it.`,
 		title, b.selfURL, strings.Join(keys, ", "), id)
-	status, text := runAgent(ag, dir, prompt, flags...)
+	status, text := b.runAgent(ag, dir, prompt, mcp, false)
 	if status != "ok" {
 		text = "Jira check failed: " + text
 	}
@@ -1320,7 +1324,7 @@ func (b *Board) prep(id string) {
 	if prompt == "" {
 		return
 	}
-	status, text := runAgent(b.agentFor("headless", area, ""), dir, prompt)
+	status, text := b.runAgent(b.agentFor("headless", area, ""), dir, prompt, mcpSet{}, false)
 	if status != "ok" {
 		text = "Preprocessing failed: " + text
 	}
