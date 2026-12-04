@@ -34,7 +34,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -271,6 +273,39 @@ type mcpSet struct {
 	only   bool
 }
 
+// mcpFile is the {mcpFile} of interface i's mcp flags: config in a file next to the state file, named by its hash, for
+// a CLI that reads its MCP servers from a file (Gemini CLI's settings), not a flag; "" when i takes no file.
+func (b *Board) mcpFile(i *Interface, config string) (string, error) {
+	if config == "" || !slices.ContainsFunc(i.MCP, func(f string) bool { return strings.Contains(f, "{mcpFile}") }) {
+		return "", nil
+	}
+	sum := sha256.Sum256([]byte(config))
+	dir := filepath.Join(filepath.Dir(b.path), "mcp")
+	path := filepath.Join(dir, hex.EncodeToString(sum[:8])+".json")
+	if _, err := os.Stat(path); err == nil {
+		return path, nil // same name, same servers; a session may be reading it
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("mcpFile: %w", err)
+	}
+	f, err := os.CreateTemp(dir, "*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("mcpFile: %w", err)
+	}
+	_, err = f.WriteString(config)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", fmt.Errorf("mcpFile: %w", err)
+	}
+	return path, nil
+}
+
 // mcpFor is mcpFlags for the area id's servers.
 func (b *Board) mcpFor(area string, session bool) mcpSet {
 	var names []string
@@ -341,8 +376,8 @@ func (i *Interface) does(job string) bool {
 var fragments = []string{"{model}", "{mcp}", "{onlyMcp}", "{noTools}", "{session}"}
 
 // cliArgv is CLI interface i's argv tmpl for agent ag with MCP servers mcp: an element of fragments is its flags from on,
-// or nothing when on has none for it; vars ("{x}", value, ...), with {command}, {model} and {mcpConfig}, are replaced
-// within every other element and within the flags.
+// or nothing when on has none for it; vars ("{x}", value, ...), with {command}, {model} and {mcpConfig} (and from the
+// caller {mcpFile}, see mcpFile), are replaced within every other element and within the flags.
 func (i *Interface) cliArgv(tmpl []string, ag *Agent, mcp mcpSet, on map[string][]string, vars ...string) []string {
 	on = maps.Clone(on)
 	if on == nil {
@@ -1766,10 +1801,14 @@ func (b *Board) spawnSession(ag Agent, dir, id, name string, l launch) (string, 
 	if l.resume {
 		start["{session}"] = i.Session.Resume
 	}
+	file, err := b.mcpFile(i, l.mcp.config)
+	if err != nil {
+		return "", fmt.Errorf("spawn: %w", err)
+	}
 	// zsh -lic gives the session the user's login env; the service's own PATH is bare.
 	// The agent command and the prompt reach zsh as "$0" and "$@", never as shell text.
 	session := slices.Concat([]string{"zsh", "-lic", `exec "$0" "$@"`},
-		i.cliArgv(i.Session.Argv, &ag, l.mcp, start, "{prompt}", l.prompt, "{name}", name, "{id}", l.id, "{hooks}", hooks.String()))
+		i.cliArgv(i.Session.Argv, &ag, l.mcp, start, "{prompt}", l.prompt, "{name}", name, "{id}", l.id, "{hooks}", hooks.String(), "{mcpFile}", file))
 	if _, h, ok := b.host(); ok {
 		return h.spawn(dir, name, session)
 	}
@@ -2328,7 +2367,11 @@ func (b *Board) runAgent(ag Agent, dir, prompt string, mcp mcpSet, noTools bool)
 	if noTools {
 		on = map[string][]string{"{noTools}": i.NoTools}
 	}
-	argv := i.cliArgv(i.Run.Argv, &ag, mcp, on, "{prompt}", prompt)
+	file, err := b.mcpFile(i, mcp.config)
+	if err != nil {
+		return "failed", err.Error()
+	}
+	argv := i.cliArgv(i.Run.Argv, &ag, mcp, on, "{prompt}", prompt, "{mcpFile}", file)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // the agent is config.toml's, the service's own setting

@@ -1,0 +1,17 @@
+# Gemini CLI: a CLI interface, run as its command (an agent's own command overrides it, e.g. a wrapper that sets
+# GEMINI_API_KEY; else Gemini CLI's own auth: ~/.gemini/.env or its login).
+# It reads MCP servers only from a settings file: {mcpFile} is the job's, which the board writes, given to it as its
+# system settings, which merge over its own. So its own servers stay too: onlyMcp has no flags here.
+# Its hooks live in that file too and report in its own shape, so it gets none: no answered questions or remote-control
+# links, but its sessions have the board's ask_board MCP tool, and the board watches their pane.
+command = "gemini"
+model = ["-m", "{model}"]
+mcp = ["GEMINI_CLI_SYSTEM_SETTINGS_PATH={mcpFile}"] # an env var, so every argv starts with env
+
+[run]
+argv = ["env", "{mcp}", "{command}", "--approval-mode", "yolo", "--output-format", "text", "{model}", "{prompt}"]
+output = "text"
+
+# No start or resume: it can't be given a session id, so every session starts afresh.
+[session]
+argv = ["env", "{mcp}", "{command}", "--approval-mode", "yolo", "{model}", "--prompt-interactive", "{prompt}"]

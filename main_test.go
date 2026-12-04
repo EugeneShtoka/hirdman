@@ -1731,6 +1731,31 @@ resume = ["again", "{id}"]`
 	}
 }
 
+func TestMCPFile(t *testing.T) {
+	dir := t.TempDir()
+	b := &Board{path: filepath.Join(dir, "state.json")}
+	gemini := builtins()["gemini"]
+	conf := `{"mcpServers":{}}`
+	path, err := b.mcpFile(&gemini, conf)
+	if data, _ := os.ReadFile(path); err != nil || string(data) != conf || filepath.Dir(path) != filepath.Join(dir, "mcp") {
+		t.Fatalf("mcpFile = %q, %v holding %q, want the servers next to the state", path, err, data)
+	}
+	if again, _ := b.mcpFile(&gemini, conf); again != path {
+		t.Errorf("mcpFile again = %q, want the same file %q", again, path)
+	}
+	claude := builtins()["claude-code"]
+	if none, _ := b.mcpFile(&claude, conf); none != "" {
+		t.Errorf("mcpFile for claude-code = %q, want none: it takes a flag", none)
+	}
+	argv := gemini.cliArgv(gemini.Run.Argv, &Agent{Model: "m1"}, mcpSet{config: conf}, nil, "{prompt}", "hi", "{mcpFile}", path)
+	if want := []string{"env", "GEMINI_CLI_SYSTEM_SETTINGS_PATH=" + path, "gemini", "--approval-mode", "yolo", "--output-format", "text", "-m", "m1", "hi"}; !slices.Equal(argv, want) {
+		t.Errorf("gemini run argv = %q, want %q", argv, want)
+	}
+	if argv = gemini.cliArgv(gemini.Session.Argv, &Agent{}, mcpSet{}, nil, "{prompt}", "go"); argv[1] != "gemini" || argv[len(argv)-1] != "go" {
+		t.Errorf("gemini session argv without servers = %q", argv)
+	}
+}
+
 func TestJSONPath(t *testing.T) {
 	var v any
 	if err := json.Unmarshal([]byte(`{"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"hi"}]}],
