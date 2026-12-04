@@ -1065,6 +1065,14 @@ func TestPruneWorktree(t *testing.T) {
 	run(ahead, "commit", "-q", "--allow-empty", "-m", "after the merge")
 	locked, lockedSHA := tree("locked")
 	run(repo, "worktree", "lock", locked)
+	// Its pull request got a commit pushed from elsewhere, which this checkout never pulled.
+	behindPath, _ := tree("behind")
+	run(behindPath, "commit", "-q", "--allow-empty", "-m", "pushed from elsewhere")
+	behindSHA := run(behindPath, "rev-parse", "HEAD")
+	run(behindPath, "reset", "-q", "--hard", "HEAD~1")
+	if got, err := pruneWorktree(repo, "behind", behindSHA); err != nil || got != "removed .worktrees/behind and branch behind, merged" {
+		t.Errorf("behind: %q, %v", got, err)
+	}
 	busy, busySHA := tree("busy")
 	sleep := exec.CommandContext(t.Context(), "sleep", "30")
 	sleep.Dir = busy
@@ -1131,6 +1139,34 @@ func TestCleanMerged(t *testing.T) {
 		"removed .worktrees/feature and branch feature, merged",
 	}; !slices.Equal(notes, want) {
 		t.Errorf("notes = %q, want %q", notes, want)
+	}
+}
+
+// A merged pull request's worktree goes even while its task stays open for another one.
+func TestSettlePrunesMerged(t *testing.T) {
+	repo, _, tree := gitRepo(t)
+	path, sha := tree("feature")
+	bin, dir := t.TempDir(), t.TempDir()
+	gh := `case "$*" in
+*/pulls/1) echo '{"state":"closed","merged":true,"closed_at":"2026-11-17T16:00:00Z","head":{"ref":"feature","sha":"` + sha + `"}}';;
+*/pulls/2) echo '{"state":"open"}';;
+*) exit 1;;
+esac`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\n"+gh+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, clean: true, areas: []Area{{ID: "a", Dir: repo}}}
+	b.st.Tasks = map[string]*Task{"t": {ID: "t", Area: "a", Status: "waiting", WaitingFor: "PR review", Links: []map[string]string{
+		{"url": "https://github.com/o/r/pull/1"}, {"url": "https://github.com/o/r/pull/2"},
+	}}}
+
+	b.settleMerged([]settleCheck{{"t", "https://github.com/o/r/pull/1"}}, "2026-11-17T12:00:00Z")
+	if task := b.st.Tasks["t"]; task.Status != "waiting" {
+		t.Errorf("status %s, want waiting for pull request 2", task.Status)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("merged worktree still there: %v", err)
 	}
 }
 
