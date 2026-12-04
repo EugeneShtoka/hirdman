@@ -151,6 +151,8 @@ dialog::backdrop { background: rgb(10 14 24 / .45); }
 .dlg { display: grid; gap: 1rem; padding: 1.125rem 1.25rem 1.25rem; }
 .dlg-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.75rem; align-items: start; }
 .dlg-head h2 { font: 700 1.25rem/1.25 var(--display); margin: 0 0 0.375rem; text-wrap: balance; overflow-wrap: anywhere; }
+.dlg-head h2[contenteditable] { cursor: text; border-radius: 0.25rem; }
+.dlg-head h2[contenteditable]:hover { background: var(--accent-soft); }
 .x { all: unset; cursor: pointer; font: 1.25rem var(--mono); color: var(--muted); padding: 0 0.375rem; border-radius: 0.375rem; }
 .x:focus-visible { outline: 0.125rem solid var(--accent); }
 .story { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
@@ -414,7 +416,7 @@ function renderDialog(fresh) {
   const t = state.tasks.find((x) => x.id === openId);
   if (!t) return;
   if (fresh) { pend = []; $("dlg-body").innerHTML = `
-    <div class="dlg-head"><div><h2 id="dlg-title"></h2><div class="meta" id="d-meta"></div></div>
+    <div class="dlg-head"><div><h2 id="dlg-title" contenteditable="plaintext-only" spellcheck="false" title="Rename: edit, then Enter"></h2><div class="meta" id="d-meta"></div></div>
       <button class="x" id="x" aria-label="Close">×</button></div>
     <div class="next" id="d-next"></div>
     <details class="fold" id="d-story-fold" open><summary><h3>Story</h3></summary><div id="d-story" style="display:grid;gap:0.5rem;margin-top:0.5rem"></div></details>
@@ -449,7 +451,7 @@ function renderDialog(fresh) {
     ...(t.links || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || shortUrl(l.url))} ↗</a>`),
     // An attached file opens in a new tab: the browser shows an image, text or PDF, and downloads the rest.
     ...(t.files || []).map((f) => f.split("/").pop()).map((n) => `<a href="api/tasks/${encodeURIComponent(t.id)}/files/${encodeURIComponent(n)}" target="_blank" rel="noopener">📎 ${esc(n)} ↗</a>`)];
-  put($("dlg-title"), esc(t.title));
+  if (document.activeElement !== $("dlg-title")) put($("dlg-title"), esc(t.title));
   put($("d-meta"), `${pills(t, true)}${t.since ? `<span>since ${dm(t.since)}</span>` : ""}`);
   $("d-next").hidden = !t.next;
   put($("d-next"), t.next ? `<strong>Next from you:</strong> ${linkify(t.next, t.area)}` : "");
@@ -740,6 +742,21 @@ async function setTriggers(triggers) {
   if (!r || !r.ok) { $("f-err").hidden = false; $("f-err").textContent = "Couldn't change the triggers."; return; }
   apply(r);
 }
+// The task's title is edited in place: Enter or leaving it saves, Escape puts it back.
+$("dlg").addEventListener("focusout", async (e) => {
+  if (e.target.id !== "dlg-title" || !openId) return;
+  const t = state.tasks.find((x) => x.id === openId), title = e.target.textContent.trim();
+  if (!t || !title || title === t.title) { e.target._html = null; return renderDialog(false); }
+  const r = await fetch(`api/tasks/${encodeURIComponent(openId)}?actor=eugene`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) }).catch(() => null);
+  if (!r || !r.ok) { $("f-err").hidden = false; $("f-err").textContent = "Couldn't rename the task."; e.target._html = null; return renderDialog(false); }
+  apply(r);
+});
+$("dlg").addEventListener("keydown", (e) => {
+  if (e.target.id !== "dlg-title" || (e.key !== "Enter" && e.key !== "Escape")) return;
+  e.preventDefault();
+  if (e.key === "Escape") e.target.textContent = (state.tasks.find((x) => x.id === openId) || {}).title || "";
+  e.target.blur();
+});
 $("dlg").addEventListener("close", () => { openId = null; });
 // Moving a task to another area also moves where its next session runs.
 $("dlg").addEventListener("change", async (e) => {
