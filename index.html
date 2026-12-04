@@ -154,6 +154,7 @@ dialog::backdrop { background: rgb(10 14 24 / .45); }
 .x { all: unset; cursor: pointer; font: 1.25rem var(--mono); color: var(--muted); padding: 0 0.375rem; border-radius: 0.375rem; }
 .x:focus-visible { outline: 0.125rem solid var(--accent); }
 .story { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
+.next { overflow-wrap: anywhere; max-width: 72ch; padding: 0.5rem 0.75rem; border-left: 3px solid var(--warn); background: var(--warn-soft); border-radius: 0.25rem; }
 /* A question the task's agent session waits on, answered here. */
 .ask { border: 1px solid var(--warn); border-radius: 0.625rem; padding: 0.75rem 0.875rem; display: grid; gap: 0.75rem; }
 fieldset.proj { border: 1px solid var(--line); border-radius: 0.625rem; margin: 0; padding: 0.75rem 0.875rem; display: grid; gap: 0.625rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
@@ -415,7 +416,9 @@ function renderDialog(fresh) {
   if (fresh) { pend = []; $("dlg-body").innerHTML = `
     <div class="dlg-head"><div><h2 id="dlg-title"></h2><div class="meta" id="d-meta"></div></div>
       <button class="x" id="x" aria-label="Close">×</button></div>
-    <div id="d-story" style="display:contents"></div>
+    <div class="next" id="d-next"></div>
+    <details class="fold" id="d-story-fold" open><summary><h3>Story</h3></summary><div id="d-story" style="display:grid;gap:0.5rem;margin-top:0.5rem"></div></details>
+    <div id="d-refs" style="display:contents"></div>
     <form class="ask" id="d-ask" hidden></form>
     <div class="tagrow" style="gap:0.875rem"><label for="f-area">Project<select id="f-area">${areaOpts(t.area)}</select></label>
       <label for="f-urgency">Urgency<select id="f-urgency">${levelOpts(t.urgency)}</select></label>
@@ -448,8 +451,10 @@ function renderDialog(fresh) {
     ...(t.files || []).map((f) => f.split("/").pop()).map((n) => `<a href="api/tasks/${encodeURIComponent(t.id)}/files/${encodeURIComponent(n)}" target="_blank" rel="noopener">📎 ${esc(n)} ↗</a>`)];
   put($("dlg-title"), esc(t.title));
   put($("d-meta"), `${pills(t, true)}${t.since ? `<span>since ${dm(t.since)}</span>` : ""}`);
-  put($("d-story"), `${t.summary ? `<div class="story">${linkify(t.summary, t.area)}</div>` : `<div class="hint">No story recorded yet. The agent can fill it in.</div>`}
-    ${refs.length ? `<div class="refs">${refs.join("")}</div>` : ""}`);
+  $("d-next").hidden = !t.next;
+  put($("d-next"), t.next ? `<strong>Next from you:</strong> ${linkify(t.next, t.area)}` : "");
+  put($("d-story"), t.summary ? `<div class="story">${linkify(t.summary, t.area)}</div>` : `<div class="hint">No story recorded yet. The agent can fill it in.</div>`);
+  put($("d-refs"), refs.length ? `<div class="refs">${refs.join("")}</div>` : "");
   const q = t.job && t.job.question;
   $("d-ask").hidden = !q;
   $("f-resume-row").hidden = busy || !(t.job && t.job.sessionId);

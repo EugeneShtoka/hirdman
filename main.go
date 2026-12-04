@@ -107,6 +107,7 @@ type Task struct {
 	Since      string              `json:"since,omitempty"`
 	Order      int                 `json:"order,omitempty"`
 	Summary    string              `json:"summary,omitempty"`    // the story: what was asked, by whom, what's known
+	Next       string              `json:"next,omitempty"`       // what Eugene has to do next, in a line; empty when nothing
 	Tags       []string            `json:"tags,omitempty"`       // Eugene's own labels, set on the board
 	Urgency    string              `json:"urgency,omitempty"`    // high | medium | low, medium unless set
 	Importance string              `json:"importance,omitempty"` // high | medium | low, medium unless set
@@ -1642,7 +1643,7 @@ func (b *Board) prompt(t *Task, req actRequest) (string, error) {
 	fmt.Fprintf(&sb, "\nWhat to do: %s\n\nKeep the board current while you work (JSON body, fields merge):\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"status\":\"waiting\",\"waitingFor\":\"PR review\"}'   # todo|doing|waiting|done|dropped; waitingFor: what who owes; start it with \"PR review\" when that is all, and the merge closes the task\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"triggers\":[{\"on\":\"main\",\"do\":\"...\"}]}'   # work left for after the merge: a session starts on the task to do it once a pull request it links reaches that branch (or \"at\": an RFC 3339 time, or \"jiraStatus\"); this replaces task.triggers, so keep the ones it has; the merge doesn't close a task with one not fired yet\n"+
-		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"summary\":\"...\"}'    # when the story changed\n"+
+		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"summary\":\"...\"}'    # the story as it stands: what was asked, what is done, what is left; rewrite it whenever the work moves on, not only when the ask changes\n"+"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"next\":\"...\"}'    # what Eugene has to do next, one short line (\"review PR #12\", \"answer the TMDV-1870 question\"); \"\" when nothing\n"+
 		"Keep every field true as the work moves on: status, who, waitingFor (clear it once answered), jiraStatus. The title is a short name of the thing\n"+
 		"(\"TMDV-1870 All Matches sort by time\"): who owes what, since when, answered or not go in those fields; shorten a title that carries them.\n",
 		b.rule(t, req.Action), b.selfURL, t.ID)
@@ -2063,7 +2064,7 @@ const mcpInstructions = "Hirdman is Eugene's task board. A conversation it start
 	"which names the task and its id and asks for one report. Once that report is posted the board sees nothing more of the " +
 	"conversation, whether it goes on in the board's pane or was resumed elsewhere (claude --resume, claude.ai). So from then on, " +
 	"end every turn that did more work on the task with note_task: 1-3 plain lines on what changed; and call update_task when " +
-	"its status, waitingFor or story changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
+	"its status, waitingFor, story or Eugene's next step changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
 	"In a conversation the board did not start on a task, leave these tools alone."
 
 var mcpTools = func() []map[string]any {
@@ -2075,7 +2076,7 @@ var mcpTools = func() []map[string]any {
 	return []map[string]any{
 		tool("note_task", "Add an entry to a Hirdman task's history.",
 			map[string]any{"task": str("the task's id"), "text": str("1-3 plain lines on what changed")}),
-		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, "+
+		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, next (what Eugene has to do next, one line), "+
 			"triggers (replaces the task's), as the board's PUT /api/tasks/{id} does.",
 			map[string]any{"task": str("the task's id"), "fields": map[string]any{"type": "object"}}),
 		{"name": "ask_board", "description": "Ask Eugene on a Hirdman task's card, as AskUserQuestion asks in the terminal, while " +
