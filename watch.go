@@ -174,6 +174,11 @@ func (b *Board) briefNow(ids ...string) {
 	for _, id := range ids {
 		b.rerun[id] = true
 	}
+	b.nudge()
+}
+
+// nudge wakes scheduleBrief to look at what is due now.
+func (b *Board) nudge() {
 	select {
 	case b.wake <- struct{}{}:
 	default:
@@ -280,6 +285,9 @@ func (b *Board) scheduleBrief() {
 			}
 			b.saveOrLog()
 		}
+		for _, a := range b.duePulls() {
+			b.startPull(a, 0)
+		}
 		b.mu.Unlock()
 
 		if len(due) > 0 {
@@ -327,7 +335,10 @@ func (b *Board) runBriefs(due []string) {
 			}
 		}
 	}
-	if prompt, ids := b.roadmapPrompt(roadmap); prompt != "" {
+	b.mu.Lock()
+	prompt, ids := b.roadmapPrompt(roadmap, 0)
+	b.mu.Unlock()
+	if prompt != "" {
 		run(b.agentFor("headless", "", ""), "roadmap", b.home, prompt, mcpSet{}, ids...)
 	}
 
@@ -349,7 +360,7 @@ func (b *Board) dueBriefs() []string {
 		switch {
 		case !b.briefs(a):
 			delete(b.rerun, a.ID)
-		case b.briefing(a.ID): // a name waits for the running brief to end
+		case b.briefing(a.ID) || b.pulling(a.ID): // a name waits for the running brief or pull to end
 		case b.rerun[a.ID] || a.every > 0 && time.Since(b.lastBrief(a.ID)) >= a.every:
 			delete(b.rerun, a.ID)
 			due = append(due, a.ID)
@@ -370,31 +381,48 @@ func (b *Board) briefing(id string) bool {
 }
 
 // roadmapPrompt asks the agent to keep one task per next item of the roadmap files of the areas ids names, and returns the
-// areas that have files; "" when none has.
-func (b *Board) roadmapPrompt(ids []string) (string, []string) {
-	var files strings.Builder
+// areas that have files; "" when none has. An area with a pull limit gets as many new tasks as it has open slots, plus
+// more. The caller holds b.mu.
+func (b *Board) roadmapPrompt(ids []string, more int) (string, []string) {
+	var files, slots strings.Builder
 	var with []string
 	for i := range b.areas {
-		if !slices.Contains(ids, b.areas[i].ID) {
+		a := &b.areas[i]
+		if !slices.Contains(ids, a.ID) {
 			continue
 		}
-		for _, f := range b.areas[i].roadmapFiles() {
-			fmt.Fprintf(&files, "- area %q: %s\n", b.areas[i].ID, f)
-			if !slices.Contains(with, b.areas[i].ID) {
-				with = append(with, b.areas[i].ID)
+		for _, f := range a.roadmapFiles() {
+			fmt.Fprintf(&files, "- area %q: %s\n", a.ID, f)
+			if !slices.Contains(with, a.ID) {
+				with = append(with, a.ID)
 			}
+		}
+		if slices.Contains(with, a.ID) && (a.pull != nil || more > 0) {
+			n := more
+			if a.pull != nil {
+				n += max(*a.pull-b.open(a.ID), 0)
+			}
+			fmt.Fprintf(&slots, "- area %q: %d\n", a.ID, n)
 		}
 	}
 	if files.Len() == 0 {
 		return "", nil
 	}
+	if slots.Len() > 0 {
+		slots.WriteString("\n")
+		files.WriteString("\nNew tasks to make, for the areas that set a number (the rest take step 2's five per file):\n" + slots.String())
+	} else {
+		files.WriteString("\n")
+	}
 	return fmt.Sprintf(`Keep Eugene's Hirdman board (%s) in step with his roadmap files. This is a scheduled run and nobody is watching.
 
 The files, by the board area their tasks belong to:
-%s
-1. GET /api/state. The tasks with source "roadmap" in these areas are yours; touch no other task.
+%s1. GET /api/state. The tasks with source "roadmap" in these areas are yours; touch no other task.
 2. Read each file and find its next to-do items: what it puts now or next (a Now/Next section, unchecked boxes, the
-   top of an ordered list), not the whole backlog, at most five per file. Read only these files.
+   top of an ordered list), not the whole backlog, at most five per file. An area given a number of new tasks above
+   gets that many new tasks instead (an item that already has a task is not new; 0 makes none): take its open items in
+   the order its files put them, past Now/Next into the sections that follow once those are all on the board. Read
+   only these files.
 3. PUT /api/tasks/roadmap-<area>-<short slug of the item> (JSON, fields merge) for each one: source "roadmap", that area,
    a short title, group "roadmap", status "todo" and since today on create, and a summary that names the file's path
    and quotes the item. Send area only on create. An item the file no longer lists, or now marks done: its task goes to
@@ -406,6 +434,74 @@ The files, by the board area their tasks belong to:
    A dropped task: leave the file alone, and don't make the task again.
 
 Your final message is one line: what changed on the board and in which files.`, b.selfURL, files.String()), with
+}
+
+// open counts the area's tasks on Eugene's plate, to do or in progress, whatever their source: what its pull limit caps.
+// The caller holds b.mu.
+func (b *Board) open(area string) int {
+	n := 0
+	for _, t := range b.st.Tasks {
+		if t.Area == area && (t.Status == "todo" || t.Status == "doing") {
+			n++
+		}
+	}
+	return n
+}
+
+// pulling says whether the area's pull run is running. The caller holds b.mu.
+func (b *Board) pulling(id string) bool {
+	return b.pulls[id] != nil && b.pulls[id].Status == "running"
+}
+
+// duePulls is the areas to pull for now: below their pull limit, with a task closed since their last brief or pull began,
+// and neither of those running. The caller holds b.mu.
+func (b *Board) duePulls() []*Area {
+	var due []*Area
+	for i := range b.areas {
+		a := &b.areas[i]
+		if a.pull == nil || b.open(a.ID) >= *a.pull || b.briefing(a.ID) || b.pulling(a.ID) {
+			continue
+		}
+		since := b.lastBrief(a.ID)
+		if j := b.pulls[a.ID]; j != nil && j.StartedAt.After(since) {
+			since = j.StartedAt
+		}
+		for _, t := range b.st.Tasks {
+			if t.Area == a.ID && t.DoneAt != nil && t.DoneAt.After(since) {
+				due = append(due, a)
+				break
+			}
+		}
+	}
+	return due
+}
+
+// startPull starts the roadmap run for area a alone, for its open slots plus more new tasks, and reports whether it did:
+// not for an area without the roadmap run or its files. The caller holds b.mu.
+func (b *Board) startPull(a *Area, more int) bool {
+	if !slices.ContainsFunc(a.Runs, func(r Run) bool { return r.Builtin == "roadmap" }) {
+		return false
+	}
+	prompt, _ := b.roadmapPrompt([]string{a.ID}, more)
+	if prompt == "" {
+		return false
+	}
+	if b.pulls == nil {
+		b.pulls = map[string]*Job{}
+	}
+	j := &Job{Action: "pull", Status: "running", StartedAt: time.Now()}
+	b.pulls[a.ID] = j
+	id := a.ID
+	go func() {
+		s, text := b.runAgent(b.agentFor("headless", "", ""), b.home, prompt, mcpSet{}, false)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		now := time.Now()
+		j.Status, j.EndedAt = s, &now
+		b.logf("pull", "%s: %s: %s", id, s, text)
+		b.saveOrLog()
+	}()
+	return true
 }
 
 // lastBrief is when the area's last brief started: a scheduled run, or for work also the brief the agent last pushed.

@@ -61,14 +61,14 @@ func TestRoadmap(t *testing.T) {
 	if got, want := b.areas[2].roadmapFiles(), []string{plan, filepath.Join(kith, "ROADMAP.md")}; !slices.Equal(got, want) {
 		t.Errorf("roadmapFiles = %v, want %v", got, want)
 	}
-	if p, ids := b.roadmapPrompt([]string{"work", "plans"}); !strings.Contains(p, `area "plans": `+plan) || strings.Contains(p, `area "work"`) || !slices.Equal(ids, []string{"plans"}) {
+	if p, ids := b.roadmapPrompt([]string{"work", "plans"}, 0); !strings.Contains(p, `area "plans": `+plan) || strings.Contains(p, `area "work"`) || !slices.Equal(ids, []string{"plans"}) {
 		t.Errorf("roadmapPrompt lists the wrong files, for %v:\n%s", ids, p)
 	}
 	// Only the areas asked for.
-	if p, ids := b.roadmapPrompt([]string{"kith"}); strings.Contains(p, `area "plans"`) || !slices.Equal(ids, []string{"kith"}) {
+	if p, ids := b.roadmapPrompt([]string{"kith"}, 0); strings.Contains(p, `area "plans"`) || !slices.Equal(ids, []string{"kith"}) {
 		t.Errorf("roadmapPrompt(kith) for %v:\n%s", ids, p)
 	}
-	if p, ids := b.roadmapPrompt([]string{"work"}); p != "" || ids != nil {
+	if p, ids := b.roadmapPrompt([]string{"work"}, 0); p != "" || ids != nil {
 		t.Errorf("roadmapPrompt with no files = %q, %v; want none", p, ids)
 	}
 }
@@ -97,17 +97,19 @@ func TestAreas(t *testing.T) {
 	t.Setenv("HIRDMAN_BRIEF_EVERY", "6h") // an area without briefEvery's
 	t.Setenv("HIRDMAN_PR_URL", "https://env/pull/")
 	t.Setenv("HIRDMAN_ISSUE_URL", "")
+	t.Setenv("HIRDMAN_PULL", "3") // an area without pull's
 	brief := []Run{{Name: "brief", Prompt: "Use the brief skill."}}
 	areas, err := b.parseAreas(areasOf(t, `[{"id": "work", "name": "Work", "dir": "`+work+`", "runs": [{"name": "brief", "prompt": "Use the brief skill."}]},
-		{"id": "kith", "name": "Kith", "dir": "`+kith+`", "briefEvery": "1h", "issueUrl": "https://kith/issues/", "prUrl": "https://kith/pull/"},
+		{"id": "kith", "name": "Kith", "dir": "`+kith+`", "briefEvery": "1h", "pull": "2", "issueUrl": "https://kith/issues/", "prUrl": "https://kith/pull/"},
 		{"id": "nixos", "dir": "~/dev/nixos", "runs": []}, {"id": "personal", "name": "Personal", "dir": "~", "briefEvery": "0"}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "https://github.com/o/work/pull/", Use{}, 6 * time.Hour},
-		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "https://kith/issues/", "https://kith/pull/", Use{}, time.Hour},
-		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "https://env/pull/", Use{}, 6 * time.Hour},
-		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "https://env/pull/", Use{}, 0}}
+	two, three := 2, 3
+	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "", "https://github.com/o/work/pull/", Use{}, 6 * time.Hour, &three},
+		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "2", "https://kith/issues/", "https://kith/pull/", Use{}, time.Hour, &two},
+		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "", "https://env/pull/", Use{}, 6 * time.Hour, &three},
+		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "", "https://env/pull/", Use{}, 0, &three}}
 	if !reflect.DeepEqual(areas, want) {
 		t.Errorf("parseAreas = %v, want %v", areas, want)
 	}
@@ -117,6 +119,7 @@ func TestAreas(t *testing.T) {
 	}
 	for _, bad := range []string{`[{"id": "Kith", "dir": "/"}]`, `[{"id": "work", "dir": "/"}, {"id": "work", "dir": "/"}]`,
 		`[{"name": "no id", "dir": "/"}]`, `[{"id": "work"}]`, `[{"id": "work", "dir": "/", "briefEvery": "daily"}]`,
+		`[{"id": "work", "dir": "/", "pull": "-1"}]`, `[{"id": "work", "dir": "/", "pull": "few"}]`,
 		`[{"id": "a", "dir": "/", "runs": [{"name": "empty"}]}]`, `[{"id": "a", "dir": "/", "runs": [{"builtin": "sweep"}]}]`,
 		`[{"id": "a", "dir": "/", "runs": [{"prompt": "p", "builtin": "roadmap"}]}]`} {
 		if _, err := b.parseAreas(areasOf(t, bad)); err == nil {
@@ -225,6 +228,89 @@ func TestDueBriefs(t *testing.T) {
 	b.briefNow("kith", "nixos", "personal")
 	if got := b.dueBriefs(); !slices.Equal(got, []string{"kith"}) || !maps.Equal(b.rerun, map[string]bool{"personal": true}) {
 		t.Errorf("named: %v, left %v; want kith, personal waiting", got, b.rerun)
+	}
+}
+
+func TestPull(t *testing.T) {
+	dir, kith := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(kith, "roadmap.md"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agent := filepath.Join(dir, "agent")
+	fake := "#!/bin/sh\nprintf '%s' \"$2\" > " + dir + "/prompt\necho '{\"type\":\"result\",\"result\":\"done\"}'\n"
+	if err := os.WriteFile(agent, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	two := 2
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, home: dir, conf: Config{Agents: map[string]Agent{"opus": {Command: agent, Model: "opus"}}},
+		areas: []Area{{ID: "kith", Dir: kith, Roadmap: defaultRoadmap, Runs: defaultRuns, pull: &two},
+			{ID: "work", Runs: []Run{{Prompt: "brief"}}, pull: &two},              // a limit, but no roadmap run
+			{ID: "nixos", Dir: kith, Roadmap: defaultRoadmap, Runs: defaultRuns}}} // no limit
+	now, before := time.Now(), time.Now().Add(-time.Hour)
+	b.st.Tasks = map[string]*Task{"a": {Area: "kith", Status: "todo"}, "b": {Area: "kith", Status: "waiting"},
+		"c": {Area: "kith", Status: "done", DoneAt: &before}, "w": {Area: "work", Status: "done", DoneAt: &now}}
+	b.st.Briefs = map[string]*Job{"kith": {StartedAt: now.Add(-30 * time.Minute)}}
+
+	// One open of two is one slot (waiting is not on Eugene's plate); an area without a limit keeps five per file.
+	if p, _ := b.roadmapPrompt([]string{"kith", "nixos"}, 0); !strings.Contains(p, "- area \"kith\": 1\n") || strings.Count(p, `- area "nixos": `) != 1 {
+		t.Errorf("roadmapPrompt slots:\n%s", p)
+	}
+	if p, _ := b.roadmapPrompt([]string{"nixos"}, 1); !strings.Contains(p, "- area \"nixos\": 1\n") {
+		t.Errorf("roadmapPrompt one more, no limit:\n%s", p)
+	}
+
+	ids := func(as []*Area) (s []string) {
+		for _, a := range as {
+			s = append(s, a.ID)
+		}
+		return s
+	}
+	// kith's close was before its last brief; work's is after, but work has no roadmap run to start.
+	if got := ids(b.duePulls()); !slices.Equal(got, []string{"work"}) {
+		t.Errorf("duePulls = %v, want work", got)
+	}
+	b.st.Tasks["c"].DoneAt = &now
+	if got := ids(b.duePulls()); !slices.Equal(got, []string{"kith", "work"}) {
+		t.Errorf("duePulls after a close = %v, want kith, work", got)
+	}
+	wait := func(id string) {
+		for range 500 {
+			b.mu.Lock()
+			running := b.pulling(id)
+			b.mu.Unlock()
+			if !running {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s: pull still running", id)
+	}
+	b.mu.Lock()
+	if b.startPull(&b.areas[1], 0) || !b.startPull(&b.areas[0], 0) || len(ids(b.duePulls())) != 1 {
+		t.Errorf("startPull: want kith started and no longer due, work refused")
+	}
+	b.mu.Unlock()
+	wait("kith")
+	if p, _ := os.ReadFile(filepath.Join(dir, "prompt")); !strings.Contains(string(p), "- area \"kith\": 1\n") {
+		t.Errorf("pull ran with:\n%s", p)
+	}
+
+	post := func(body string) int {
+		rec := httptest.NewRecorder()
+		b.handlePull(rec, httptest.NewRequestWithContext(t.Context(), "POST", "/api/pull", strings.NewReader(body)))
+		return rec.Code
+	}
+	for body, want := range map[string]int{``: 400, `{"areas": ["gone"]}`: 400, `{"areas": ["work"]}`: 409} {
+		if code := post(body); code != want {
+			t.Errorf("%s: %d, want %d", body, code, want)
+		}
+	}
+	if code := post(`{"areas": ["work", "nixos"]}`); code != 202 {
+		t.Errorf("pull nixos: %d, want 202", code)
+	}
+	wait("nixos")
+	if p, _ := os.ReadFile(filepath.Join(dir, "prompt")); !strings.Contains(string(p), "- area \"nixos\": 1\n") {
+		t.Errorf("+ more ran with:\n%s", p)
 	}
 }
 
