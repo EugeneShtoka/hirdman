@@ -815,7 +815,8 @@ func pullsDone(pulls []ghPull) bool {
 // notification's own pull request closed after since: a reopened task, or one linking long-merged pull
 // requests as context, stays open through later comments on them. Merged into their own base counts (e.g.
 // development); following them further is a trigger's job. A task with a pending trigger, or waiting for more
-// than their review (see endsWithPulls), only gets a note. No agent runs.
+// than their review (see endsWithPulls), only gets a note. No agent runs. A merged one's worktree goes
+// even when the task stays open (see pruneMerged).
 func (b *Board) settleMerged(checks []settleCheck, since string) {
 	for _, c := range checks {
 		b.mu.Lock()
@@ -829,9 +830,46 @@ func (b *Board) settleMerged(checks []settleCheck, since string) {
 		}
 		pulls := settlePulls(c.id, pages)
 		i := slices.Index(pages, c.page)
-		if i >= 0 && pulls != nil && pulls[i].ClosedAt > since && pullsDone(pulls) {
+		if i < 0 || pulls == nil || pulls[i].ClosedAt <= since {
+			continue
+		}
+		if pullsDone(pulls) {
 			b.settle(c.id)
 		}
+		if pulls[i].Merged {
+			b.pruneMerged(c.id, &pulls[i])
+		}
+	}
+}
+
+// pruneMerged runs pruneWorktree for p, a pull request open task id links that just merged, with
+// HIRDMAN_CLEAN_MERGED: a task kept open by more than it (another pull request, an answer, a deploy) no
+// longer keeps its worktree. Its session stays. A task done by now had its cleanup from doneNow.
+func (b *Board) pruneMerged(id string, p *ghPull) {
+	b.mu.Lock()
+	t := b.st.Tasks[id]
+	if !b.clean || t == nil || t.Status == "done" || t.Status == "dropped" {
+		b.mu.Unlock()
+		return
+	}
+	dir, err := b.dirFor(t)
+	b.mu.Unlock()
+	if err != nil {
+		log.Printf("github: clean %s: %v", id, err)
+		return
+	}
+	text, err := pruneWorktree(dir, p.Head.Ref, p.Head.SHA)
+	if err != nil {
+		log.Printf("github: clean %s: %v", id, err)
+	}
+	if text == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if t := b.st.Tasks[id]; t != nil {
+		b.note(t, "board", "cleanup", text)
+		b.saveOrLog()
 	}
 }
 
@@ -1372,7 +1410,7 @@ func (b *Board) cleanMerged(id, dir, pane string, pages []string) {
 }
 
 // pruneWorktree removes branch's worktree from dir/.worktrees/, and then branch, only when nothing in it
-// can be lost or is in use: it is still at sha (the merged head), has nothing uncommitted, isn't locked and
+// can be lost or is in use: it is at sha (the merged head) or behind it, has nothing uncommitted, isn't locked and
 // no process runs in it. It returns what it did for the task's history, "" when no worktree there has branch.
 func pruneWorktree(dir, branch, sha string) (string, error) {
 	dir, err := filepath.EvalSymlinks(dir) // git lists real paths
@@ -1390,7 +1428,7 @@ func pruneWorktree(dir, branch, sha string) (string, error) {
 		return "", fmt.Errorf("pruneWorktree: %w", err)
 	case locked:
 		return "kept " + name + ": it is locked", nil
-	case head != sha:
+	case head != sha && !behind(dir, head, sha):
 		return "kept " + name + ": " + branch + " has moved on from the merged head", nil
 	case status != "":
 		return "kept " + name + ": it has uncommitted changes", nil
@@ -1405,6 +1443,19 @@ func pruneWorktree(dir, branch, sha string) (string, error) {
 		return "removed " + name + ", merged; kept branch " + branch, fmt.Errorf("pruneWorktree: %w", err)
 	}
 	return "removed " + name + " and branch " + branch + ", merged", nil
+}
+
+// behind is whether head is an ancestor of sha: a branch the pull request moved past (a push from elsewhere)
+// has nothing the merge lacks. sha, when missing here, is fetched from origin first.
+func behind(dir, head, sha string) bool {
+	if _, err := git(dir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		if _, err := git(dir, "fetch", "--quiet", "origin", sha); err != nil {
+			log.Printf("behind: %v", err)
+			return false
+		}
+	}
+	_, err := git(dir, "merge-base", "--is-ancestor", head, sha)
+	return err == nil
 }
 
 // worktreeOf is the worktree directly in dir/.worktrees/ that has branch checked out: its path ("" when
