@@ -3,16 +3,17 @@
 // The agent runs as its interface describes: Claude Code by default (see Interface, spawnSession, runAgent).
 //
 // Config: HIRDMAN_CONFIG (~/.config/hirdman/config.toml), see Config: the MCP servers, [mcp.<name>] with "command" and
-// "args" or "url", see MCPServer; the board's areas, [[areas]] with "id", "name", "dir", "roadmap", "mcp", "briefEvery",
+// "args" or "url", see MCPServer; the board's areas, [[areas]] with "id", "name", "dir", "roadmap", "mcp", "briefEvery", "pull",
 // "issueUrl", "prUrl", [areas.use], [[areas.runs]] and [[areas.feeds]], the board's areas and the folders their sessions
 // run in; roadmap: the files the roadmap run reads, see defaultRoadmap; mcp: the [mcp] servers its agents get, and only
 // those, unset is the folder's own; briefEvery: how often the area is briefed, a Go duration, default briefEvery, unset or
-// 0 only by the board's button, see scheduleBrief; issueUrl / prUrl: the area's link bases, default issueUrl / prUrl; prUrl
+// 0 only by the board's button, see scheduleBrief; pull: how many open tasks the area keeps, the roadmap run adding new
+// ones only up to it, default pull, unset no limit, see duePulls; issueUrl / prUrl: the area's link bases, default issueUrl / prUrl; prUrl
 // first defaults to its folder's GitHub origin; use: the agents its jobs run on, over the board's [use]; runs: what its
 // brief is, see Run; feeds: the MCP tools whose messages are its issue updates, see Feed. [agents.<name>] and [use]: the
 // agents and which one each job runs on, see Agent and Use. [hosts.<name>]: terminal multiplexers sessions can run in,
 // see Host. [decisions]: the tiers each question the board decides on its own goes through, see Chain and decide. And the board's settings, each of which its env var, set, wins
-// over: briefEvery (HIRDMAN_BRIEF_EVERY), jiraPoll (HIRDMAN_JIRA_POLL: how often feeds are read), githubPoll
+// over: briefEvery (HIRDMAN_BRIEF_EVERY), pull (HIRDMAN_PULL), jiraPoll (HIRDMAN_JIRA_POLL: how often feeds are read), githubPoll
 // (HIRDMAN_GITHUB_POLL), issueKey (HIRDMAN_ISSUE_KEY),
 // url (HIRDMAN_URL: how the agent reaches us),
 // terminal (HIRDMAN_TERMINAL: where sessions open: unset or "wezterm" is the wezterm mux; a [hosts.<name>], see Host, such
@@ -57,6 +58,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -167,6 +169,7 @@ type Board struct {
 	prepping sync.Mutex           // one task preprocessing at a time, see prep
 	wake     chan struct{}        // nudges scheduleBrief out of its sleep
 	rerun    map[string]bool      // area ids to brief now: the board's button, or a brief that ran while kith was down
+	pulls    map[string]*Job      // per area id, its last pull run, see startPull
 	ghETag   string               // pollGitHub's own: the ETag of its last notifications answer
 	ghOwn    string               // pollOwn's own: the ETag of its last events answer
 	ghLogin  string               // the gh user, read once by pollOwn
@@ -197,10 +200,12 @@ type Area struct {
 	MCP        []string      `json:"mcp" toml:"mcp"`
 	Feeds      []Feed        `json:"feeds,omitempty" toml:"feeds,omitempty"`
 	BriefEvery string        `json:"briefEvery,omitempty" toml:"briefEvery,omitempty"`
+	Pull       string        `json:"pull,omitempty" toml:"pull,omitempty"`
 	IssueURL   string        `json:"issueUrl,omitempty" toml:"issueUrl,omitempty"`
 	PRURL      string        `json:"prUrl,omitempty" toml:"prUrl,omitempty"`
 	Use        Use           `json:"use,omitzero" toml:"use,omitempty"`
 	every      time.Duration // BriefEvery, parsed; 0 is never on schedule
+	pull       *int          // Pull, parsed; nil is no limit
 }
 
 // Run is one agent run of an area's brief: Prompt, run in the area's folder, or the built-in "roadmap" run, which keeps a
@@ -707,6 +712,10 @@ func (b *Board) parseAreas(conf []Area) ([]Area, error) {
 				return nil, fmt.Errorf("parseAreas: %s: briefEvery: %w", a.ID, err)
 			}
 		}
+		var err error
+		if a.pull, err = parsePull(cmp.Or(a.Pull, os.Getenv("HIRDMAN_PULL"))); err != nil {
+			return nil, fmt.Errorf("parseAreas: %s: %w", a.ID, err)
+		}
 		if a.Dir == "~" || strings.HasPrefix(a.Dir, "~/") {
 			a.Dir = filepath.Join(b.home, a.Dir[1:])
 		}
@@ -716,6 +725,18 @@ func (b *Board) parseAreas(conf []Area) ([]Area, error) {
 		}
 	}
 	return areas, nil
+}
+
+// parsePull is a pull setting, a count of tasks; "" is no limit, nil.
+func parsePull(v string) (*int, error) {
+	if v == "" {
+		return nil, nil //nolint:nilnil // no limit is not an error
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return nil, fmt.Errorf("pull: %q, want a count of tasks", v)
+	}
+	return &n, nil
 }
 
 // ghRemoteRe is a GitHub remote's owner/repo: git@github.com:o/r.git, https://github.com/o/r, ssh://git@github.com/o/r.git.
@@ -962,6 +983,37 @@ func (b *Board) handleBriefRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"status": "queued", "areas": ids})
 }
 
+// handlePull runs the roadmap run of the areas the board's "+ more" button names ({"areas": [ids]}, the ones the filter
+// shows) now, for one new task each over their pull limit; an area with no roadmap files, or being briefed or pulled, is
+// left out.
+func (b *Board) handlePull(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Areas []string `json:"areas"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Areas) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "areas: required, the ids of the areas to pull for"})
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for _, id := range body.Areas {
+		i := slices.IndexFunc(b.areas, func(a Area) bool { return a.ID == id })
+		if i < 0 {
+			writeJSON(w, 400, map[string]string{"error": "areas: no area " + id + " in config.toml"})
+			return
+		}
+		if !b.briefing(id) && !b.pulling(id) && b.startPull(&b.areas[i], 1) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeJSON(w, 409, map[string]string{"error": "nothing to pull: those areas have no roadmap files, or are being briefed or pulled"})
+		return
+	}
+	writeJSON(w, 202, map[string]any{"status": "started", "areas": ids})
+}
+
 // mergePatch returns t with patch's fields over it. jiraStatus merges per key, so updating one
 // ticket keeps the others.
 func mergePatch(t *Task, patch map[string]json.RawMessage) (Task, error) {
@@ -1113,6 +1165,9 @@ func (b *Board) handleUpsert(w http.ResponseWriter, r *http.Request) { //nolint:
 		}
 		if next.Status == "done" {
 			b.doneNow(&next)
+		}
+		if next.Status == "done" || next.Status == "dropped" {
+			b.nudge() // its area may want a pull now, see duePulls
 		}
 		// Closed on the board; a session closing its own task stays open for Eugene.
 		if (next.Status == "done" || next.Status == "dropped") && r.URL.Query().Get("actor") == "eugene" {
@@ -1551,6 +1606,7 @@ func (b *Board) handleAct(w http.ResponseWriter, r *http.Request) {
 	switch req.Action {
 	case "drop":
 		setStatus(t, "dropped")
+		b.nudge() // its area may want a pull now, see duePulls
 		b.stopSession(t)
 		b.note(t, "eugene", "drop", strings.TrimSpace("Dropped. "+req.Comment))
 	case "reply", "act", "qa":
@@ -2462,6 +2518,7 @@ func (b *Board) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/log", b.handleLog)
 	mux.HandleFunc("PUT /api/brief", b.handleBrief)
 	mux.HandleFunc("POST /api/brief/run", b.handleBriefRun)
+	mux.HandleFunc("POST /api/pull", b.handlePull)
 	mux.HandleFunc("PUT /api/tasks/{id}", b.handleUpsert)
 	mux.HandleFunc("DELETE /api/tasks/{id}", b.handleDelete)
 	mux.HandleFunc("POST /api/tasks/{id}/combine", b.handleCombine)
@@ -2597,6 +2654,7 @@ func (b *Board) serve(addr string) {
 // the file when set; see settings.
 type Config struct {
 	BriefEvery  string               `toml:"briefEvery,omitempty"`
+	Pull        string               `toml:"pull,omitempty"`
 	JiraPoll    string               `toml:"jiraPoll,omitempty"`
 	GitHubPoll  string               `toml:"githubPoll,omitempty"`
 	IssueKey    string               `toml:"issueKey,omitempty"`
@@ -2617,7 +2675,7 @@ type Config struct {
 
 // settings is c's settings by their env var: the settings page's keys, and what the rest of the board reads.
 func (c *Config) settings() map[string]*string {
-	return map[string]*string{"HIRDMAN_BRIEF_EVERY": &c.BriefEvery, "HIRDMAN_JIRA_POLL": &c.JiraPoll, "HIRDMAN_GITHUB_POLL": &c.GitHubPoll,
+	return map[string]*string{"HIRDMAN_BRIEF_EVERY": &c.BriefEvery, "HIRDMAN_PULL": &c.Pull, "HIRDMAN_JIRA_POLL": &c.JiraPoll, "HIRDMAN_GITHUB_POLL": &c.GitHubPoll,
 		"HIRDMAN_ISSUE_KEY": &c.IssueKey, "HIRDMAN_TERMINAL": &c.Terminal,
 		"HIRDMAN_SESSION_IN": &c.SessionIn, "HIRDMAN_CLEAN_MERGED": &c.CleanMerged, "HIRDMAN_JIRA_UPDATES": &c.JiraUpdates, "HIRDMAN_ISSUE_URL": &c.IssueURL,
 		"HIRDMAN_PR_URL": &c.PRURL, "HIRDMAN_URL": &c.URL}
@@ -2755,6 +2813,9 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 		if _, err := time.ParseDuration(v); v != "" && err != nil {
 			return nil, fmt.Errorf("%s: %w", k, err)
 		}
+	}
+	if _, err := parsePull(c.Pull); err != nil {
+		return nil, err
 	}
 	if _, err := regexp.Compile(c.IssueKey); err != nil {
 		return nil, fmt.Errorf("issueKey: %w", err)

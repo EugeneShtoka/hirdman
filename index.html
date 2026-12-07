@@ -376,7 +376,7 @@ function render() {
   for (const k in by) by[k].sort((a, b) => k === "closed" ? String(b.doneAt).localeCompare(String(a.doneAt))
     : (a.urgency === "high" ? 0 : 1) - (b.urgency === "high" ? 0 : 1) || (a.order ?? 99) - (b.order ?? 99));
   const searching = terms().length > 0;
-  put($("lanes"), LANES.map(([k, label]) => `<section class="lane" data-lane="${k}"><h2>${k === "closed" && searching ? "Closed" : label} <span class="count">${by[k].length}</span></h2>${
+  put($("lanes"), LANES.map(([k, label]) => `<section class="lane" data-lane="${k}"><h2>${k === "closed" && searching ? "Closed" : label} <span class="count">${by[k].length}</span>${k === "todo" ? `<button type="button" class="link" id="pull-more" title="One more roadmap item for each project shown">+ more</button>` : ""}</h2>${
     // A div, not a <button>: Firefox won't drag buttons.
     by[k].map((t) => `<div class="card ${t.urgency === "high" && !closed(t) ? "urgent" : ""} ${closed(t) ? "closed" : ""} ${t.status === "dropped" ? "dropped" : ""}" role="button" tabindex="0" draggable="true" data-id="${esc(t.id)}"><span class="title">${esc(t.title)}</span><span class="meta">${pills(t)}</span></div>`).join("")
     || `<div class="empty">${k === "closed" ? searching ? "No closed task matches." : "Nothing closed yet today." : "Empty."}</div>`}</section>`).join(""));
@@ -613,7 +613,14 @@ async function act(action, key) {
 $("lanes").addEventListener("keydown", (e) => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches(".card")) { e.preventDefault(); e.target.click(); }
 });
-$("lanes").addEventListener("click", (e) => {
+$("lanes").addEventListener("click", async (e) => {
+  if (e.target.id === "pull-more") {
+    e.target.disabled = true;
+    const areas = areaList().map(([v]) => v).filter((v) => !hide.area.includes(v));
+    const r = await fetch("api/pull", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ areas }) }).catch(() => null);
+    if (!r || !r.ok) { $("note").hidden = false; $("note").textContent = `Couldn't pull more: ${r ? (await r.json().catch(() => ({}))).error || r.status : "no server"}.`; }
+    return refresh();
+  }
   const c = e.target.closest(".card"); if (!c) return;
   openId = c.dataset.id; renderDialog(true); $("dlg").showModal();
 });
@@ -810,7 +817,8 @@ function setTheme(t) {
 // The board-wide values below the projects are the defaults a project without its own takes.
 const SETTINGS = [
   ["Projects", [["HIRDMAN_AREAS", "Projects", "A project's runs (what its brief is; with none set, its roadmap files), its issue feeds and its MCP servers are set in config.toml.", "projects"]]],
-  ["Briefs", [["HIRDMAN_BRIEF_EVERY", "Brief every", "How often a project without its own is briefed, e.g. 6h; empty is only by the button."]]],
+  ["Briefs", [["HIRDMAN_BRIEF_EVERY", "Brief every", "How often a project without its own is briefed, e.g. 6h; empty is only by the button."],
+    ["HIRDMAN_PULL", "Keep open", "For a project without its own: how many tasks to do or in progress it keeps before the roadmap run adds new ones, refilled when one closes; empty is no limit."]]],
   ["Watchers", [["HIRDMAN_JIRA_POLL", "Issue feed poll", "Empty is 2m."], ["HIRDMAN_GITHUB_POLL", "GitHub notifications poll", "Empty is off, e.g. 5m."],
     ["HIRDMAN_ISSUE_KEY", "Issue key pattern", "A regular expression; empty is \\b[A-Z][A-Z0-9]+-\\d+\\b."]]],
   ["Sessions", [["HIRDMAN_TERMINAL", "Terminal", "Empty is the wezterm mux; tmux, or a [hosts] entry of config.toml; else a command the session is appended to, e.g. kitty."],
@@ -828,6 +836,7 @@ const PROJECT = [["id", "Id", "Stored on its tasks: lowercase, unique, e.g. kith
   ["dir", "Folder", "Where its sessions run, e.g. ~/dev/kith."],
   ["roadmap", "Roadmap files", "Globs in the folder, comma-separated; empty is roadmap.md, TODO.md and the like; none reads no files."],
   ["briefEvery", "Brief every", "e.g. 6h; empty is the board's below; 0 is only by the button."],
+  ["pull", "Keep open", "Tasks to do or in progress before its roadmap run adds new ones, e.g. 3; empty is the board's below; 0 adds none but by + more."],
   ["issueUrl", "Issue link base", "Empty is the board's below."], ["prUrl", "Pull request link base", "Empty is its folder's GitHub origin, else the board's below."]];
 let projects = [];
 const projectHTML = (p, i) => `<fieldset class="proj" data-proj="${i}"><legend>${esc(p.name || p.id || "New project")}</legend>
