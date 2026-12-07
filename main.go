@@ -21,7 +21,8 @@
 // sessionIn (HIRDMAN_SESSION_IN: tab | window: a wezterm session's new tab in the window last used, or its own window),
 // issueUrl / prUrl (HIRDMAN_ISSUE_URL / HIRDMAN_PR_URL: link bases for issue keys and #PR numbers in the page, for areas
 // without their own), cleanMerged (HIRDMAN_CLEAN_MERGED: "1": a task moving to done with a merged pull request closes its
-// session and removes the pull request's worktree, see cleanMerged), jiraUpdates (HIRDMAN_JIRA_UPDATES: "1": a session
+// session and removes the pull request's worktree, see cleanMerged; a pull request merging removes its worktree even
+// while its task stays open, see pruneMerged), jiraUpdates (HIRDMAN_JIRA_UPDATES: "1": a session
 // working on a task moves its Jira keys as the work goes, see jiraRule).
 // Env only: HIRDMAN_ADDR (:8787), HIRDMAN_STATE (~/.local/state/hirdman/state.json).
 // The page's settings form edits config.toml, see handleSaveSettings.
