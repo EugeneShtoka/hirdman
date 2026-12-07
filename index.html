@@ -448,7 +448,8 @@ function renderDialog(fresh) {
   const refs = [...(t.jira || []).map((k) => `<span><a href="${bases(t.area).issue}${esc(k)}" target="_blank" rel="noopener"><code class="ref">${esc(k)}</code></a> <span class="pill ${late.includes(k) ? "warn" : js[k] === "Done" ? "ok" : ""}">${esc(js[k] || "status unknown")}</span></span>`),
     ...(t.messages || []).map(messageLink),
     ...(t.thread && t.thread.room ? [kithLink(t.thread.reply_to ? "reply goes here" : "reply room", t.thread.room, t.thread.reply_to)] : []),
-    ...(t.links || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || shortUrl(l.url))} ↗</a>`),
+    // A link to a Jira key the task already shows (linked, with its status) is left out; one to a comment on it stays.
+    ...(t.links || []).filter((l) => !(bases(t.area).issue && (t.jira || []).includes(shortUrl(l.url)) && !/focusedCommentId/.test(l.url))).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label || shortUrl(l.url))} ↗</a>`),
     // An attached file opens in a new tab: the browser shows an image, text or PDF, and downloads the rest.
     ...(t.files || []).map((f) => f.split("/").pop()).map((n) => `<a href="api/tasks/${encodeURIComponent(t.id)}/files/${encodeURIComponent(n)}" target="_blank" rel="noopener">📎 ${esc(n)} ↗</a>`)];
   if (document.activeElement !== $("dlg-title")) put($("dlg-title"), esc(t.title));
