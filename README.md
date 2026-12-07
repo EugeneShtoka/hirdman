@@ -10,6 +10,7 @@ One Go binary, standard library plus a TOML parser; the whole page is `index.htm
 
 - **Tasks** live in one JSON state file. Each belongs to an *area*: a project folder its sessions run in.
   Every change is also appended to a weekly history log (`log/<monday>.jsonl` next to the state file).
+  The Digest tab shows, per task, what moved since you last marked it seen.
 - **Buttons** (`reply`, `act`, `qa`) start the session agent (`[use]`) in that area's folder, in a new wezterm mux tab or window
   (or any terminal, see `HIRDMAN_TERMINAL`), with the task as JSON and the rule for that action.
 - **The brief** runs on a schedule per area (`briefEvery`) or from the page: each of the area's `runs`, a prompt the
@@ -201,6 +202,7 @@ JSON over HTTP; a task update merges the fields it sends.
 | --- | --- |
 | `GET /api/state` | The board: brief, tasks, log, config |
 | `GET /api/log` | History from the weekly logs |
+| `PUT /api/seen` | Mark the Digest seen now |
 | `PUT /api/tasks/{id}` | Create or update a task |
 | `POST /api/tasks/{id}/notes` | Add a history entry (`actor`, `kind`, `text`) |
 | `POST /api/tasks/{id}/files` | Attach files (multipart `file`) for the next session |
