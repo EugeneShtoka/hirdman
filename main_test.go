@@ -2297,11 +2297,11 @@ func TestMCP(t *testing.T) {
 	if res := tool("note_task", `{"task":"t1","text":"fixed the flake"}`); res["isError"] != false {
 		t.Errorf("note_task: %v", res)
 	}
-	if res := tool("update_task", `{"task":"t1","fields":{"status":"waiting","waitingFor":"PR review"}}`); res["isError"] != false {
+	if res := tool("update_task", `{"task":"t1","fields":{"status":"waiting","waitingFor":"PR review","title":"Flaky test","tags":["ci"]}}`); res["isError"] != false {
 		t.Errorf("update_task: %v", res)
 	}
 	tk := b.st.Tasks["t1"]
-	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || len(tk.History) != 2 ||
+	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || tk.Title != "Flaky test" || !slices.Equal(tk.Tags, []string{"ci"}) || len(tk.History) != 2 ||
 		tk.History[0] != (Entry{At: tk.History[0].At, Actor: "agent", Kind: "message", Text: "fixed the flake"}) {
 		t.Errorf("task %+v", tk)
 	}

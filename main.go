@@ -2162,7 +2162,7 @@ const mcpInstructions = "Hirdman is Eugene's task board. A conversation it start
 	"which names the task and its id and asks for one report. Once that report is posted the board sees nothing more of the " +
 	"conversation, whether it goes on in the board's pane or was resumed elsewhere (claude --resume, claude.ai). So from then on, " +
 	"end every turn that did more work on the task with note_task: 1-3 plain lines on what changed; and call update_task when " +
-	"its status, waitingFor, story or Eugene's next step changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
+	"its status, waitingFor, story, Eugene's next step, title or labels changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
 	"In a conversation the board did not start on a task, leave these tools alone."
 
 var mcpTools = func() []map[string]any {
@@ -2175,7 +2175,8 @@ var mcpTools = func() []map[string]any {
 		tool("note_task", "Add an entry to a Hirdman task's history.",
 			map[string]any{"task": str("the task's id"), "text": str("1-3 plain lines on what changed")}),
 		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, next (what Eugene has to do next, one line), "+
-			"triggers (replaces the task's), as the board's PUT /api/tasks/{id} does.",
+			"title (a short name of the thing), who, urgency and importance (high|medium|low), tags (the card's labels), jira (its keys), "+
+			"links ([{label, url}]), triggers; a list replaces the task's. As the board's PUT /api/tasks/{id} does.",
 			map[string]any{"task": str("the task's id"), "fields": map[string]any{"type": "object"}}),
 		{"name": "ask_board", "description": "Ask Eugene on a Hirdman task's card, as AskUserQuestion asks in the terminal, while " +
 			"the board's session on it runs: the call waits until he answers there, hours maybe, and returns his answers, or says to ask in the terminal.",
