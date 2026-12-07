@@ -1648,7 +1648,9 @@ ask them in the thread where the item came from and send it. Follow the CLAUDE.m
 run in, which the task's area picks (in the be repo: branch from development, pre-PR checklist, PR review post).
 Never merge, push to main, deploy or touch prod data. A task with source "roadmap" came from the roadmap file its
 summary names: once the work is done, mark its item done there, the way that file marks done items, in the work's
-own commit when git tracks the file, or just edited when it doesn't.`
+own commit when git tracks the file, or just edited when it doesn't. Write every Jira key in full (TMDV-1925, never a
+bare 1925) and put each key the task concerns in task.jira. Each message you send goes in task.messages as {label, room,
+event, url}, the url being its link from read_room; a PUT of either list replaces it, so keep what is there.`
 
 // actionRules says what each action means; a session is sent only its own.
 var actionRules = map[string]string{

@@ -267,9 +267,11 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 // Issue and PR link bases come from the server: the area's issueUrl and prUrl (its folder's GitHub origin when unset), else HIRDMAN_ISSUE_URL and HIRDMAN_PR_URL; no link when unset.
 const cfg = () => state.config || {};
 const bases = (area) => { const a = (cfg().areas || []).find((x) => x.id === area) || {}; return { issue: esc(a.issueUrl ?? cfg().issue ?? ""), pr: esc(a.prUrl ?? cfg().pr ?? "") }; };
-const refs = (s, { issue, pr }) => esc(s)
-  .replace(/\b([A-Z][A-Z0-9]+-\d+)\b/g, (m) => issue ? `<a href="${issue}${m}" target="_blank" rel="noopener"><code class="ref">${m}</code></a>` : `<code class="ref">${m}</code>`)
-  .replace(/(^|[\s(*])#(\d{3,5})\b/g, (m, pre, n) => pr ? `${pre}<a href="${pr}${n}" target="_blank" rel="noopener"><code class="ref">#${n}</code></a>` : m);
+// A bare number in a list right after a key ("TMDV-1785, 1925 and 2073") is the same project's key when it has as many digits.
+const refs = (s, { issue, pr }) => { const key = (k, label = k) => issue ? `<a href="${issue}${k}" target="_blank" rel="noopener"><code class="ref">${label}</code></a>` : `<code class="ref">${label}</code>`;
+  return esc(s)
+  .replace(/\b([A-Z][A-Z0-9]+-)(\d+)\b((?:\s*(?:,|\/|and)\s*\d+(?![\w-]))*)/g, (m, p, n, tail) => key(p + n) + tail.replace(/\d+/g, (d) => d.length === n.length ? key(p + d, d) : d))
+  .replace(/(^|[\s(*])#(\d{3,5})\b/g, (m, pre, n) => pr ? `${pre}<a href="${pr}${n}" target="_blank" rel="noopener"><code class="ref">#${n}</code></a>` : m); };
 // A URL shows short: a GitHub PR or issue as repo#N, a commit as repo@sha, a Jira issue as its key, a Confluence page as its title, else host and path cut at 40.
 const shortUrl = (u) => { try {
   const x = new URL(u), p = x.pathname.split("/").filter(Boolean), host = x.hostname.replace(/^www\./, ""), jira = host.endsWith(".atlassian.net");
