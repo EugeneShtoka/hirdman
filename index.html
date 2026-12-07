@@ -828,10 +828,11 @@ const SETTINGS = [
     ["HIRDMAN_SESSION_IN", "A wezterm session opens in", "", [["", "A new tab"], ["window", "Its own window"]]],
     ["HIRDMAN_CLEAN_MERGED", "Clean up merged work", "A merged pull request's worktree is removed, and a task done with one closes its session.", "check"],
     ["HIRDMAN_JIRA_UPDATES", "Move Jira with the work", "A session acting on a task moves its Jira keys: In Progress when it starts, QA - Staging once on staging.", "check"]]],
+  ["Archive", [["HIRDMAN_CLOSED_DIR", "Closed tasks folder", "Every done or dropped task is kept there as <id>.md, readable outside the board; ~/ allowed, empty is off."]]],
   ["Links", [["HIRDMAN_ISSUE_URL", "Issue link base", "For projects without their own; an issue key is appended, e.g. https://you.atlassian.net/browse/."],
     ["HIRDMAN_PR_URL", "Pull request link base", "For projects without their own; a #number is appended."]]],
   ["Server", [["HIRDMAN_URL", "Board URL", "How the agent reaches the board; empty is http://localhost and the address."],
-    ["HIRDMAN_ADDR", "Address", "Set in the service's env only.", "ro"], ["HIRDMAN_STATE", "State file", "Set in the service's env only.", "ro"],
+    ["HIRDMAN_ADDR", "Address", "Set in the service's env only.", "ro"], ["HIRDMAN_STATE", "State database", "Set in the service's env only.", "ro"],
     ["HIRDMAN_CONFIG", "Config file", "Set in the service's env only; these settings are saved in it.", "ro"]]],
 ];
 // A project's fields, config.toml's [[areas]] keys: [key, label, hint]. Roadmap is a list, edited comma-separated.

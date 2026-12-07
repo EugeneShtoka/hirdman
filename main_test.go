@@ -19,7 +19,70 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
+
+// savedTask is task id as b's store holds it.
+func savedTask(t *testing.T, b *Board, id string) string {
+	t.Helper()
+	var data []byte
+	if err := b.db.View(func(tx *bolt.Tx) error {
+		data = bytes.Clone(tx.Bucket(tasksBucket).Get([]byte(id)))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A new store imports the state.json beside it once; a save writes the tasks that changed, drops the gone ones, and keeps
+// a Markdown copy of each closed task in the closed folder.
+func TestStore(t *testing.T) {
+	dir := t.TempDir()
+	closed := filepath.Join(dir, "closed")
+	legacy := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(legacy, []byte(`{"brief": {"day": "mon"}, "tasks": {"a": {"id": "a", "title": "A", "status": "todo"},
+		"c": {"id": "c", "title": "C", "status": "done", "jira": ["X-1"], "history": [{"actor": "agent", "kind": "act", "text": "merged #3"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := &Board{path: filepath.Join(dir, "state.db"), closed: closed}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(legacy + ".imported"); err != nil || len(b.st.Tasks) != 2 || b.st.Brief["day"] != "mon" {
+		t.Fatalf("import: %v, %d tasks, brief %v", err, len(b.st.Tasks), b.st.Brief)
+	}
+	if md, err := os.ReadFile(filepath.Join(closed, "c.md")); err != nil || !strings.HasPrefix(string(md), "# C\n") ||
+		!strings.Contains(string(md), "- **jira:** X-1") || !strings.Contains(string(md), "merged #3") {
+		t.Errorf("c.md: %v\n%s", err, md)
+	}
+	if _, err := os.Stat(filepath.Join(closed, "a.md")); !os.IsNotExist(err) {
+		t.Errorf("an open task copied: %v", err)
+	}
+
+	b.st.Tasks["a"].Status = "done"
+	delete(b.st.Tasks, "c")
+	if err := b.save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(closed, "a.md")); err != nil {
+		t.Errorf("a closed now, not copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(closed, "c.md")); !os.IsNotExist(err) {
+		t.Errorf("a gone task's copy kept: %v", err)
+	}
+	if err := b.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = &Board{path: b.path}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.st.Tasks) != 1 || b.st.Tasks["a"].Status != "done" || b.st.Brief["day"] != "mon" {
+		t.Errorf("reloaded: %v, brief %v; want a done, brief kept", b.st.Tasks, b.st.Brief)
+	}
+}
 
 func TestWeekOf(t *testing.T) {
 	for day, want := range map[string]string{
@@ -143,8 +206,8 @@ func TestAreas(t *testing.T) {
 	}
 	// A task saved before areas and levels were required loads as work, medium; the gone groups as levels and status:
 	// "urgent" high urgency, "later" low, "waiting_on_others" an open task waiting (a closed one stays closed).
-	b.path = filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(b.path, []byte(`{"tasks": {"old": {"id": "old"}, "k": {"id": "k", "area": "kith"},
+	b.path = filepath.Join(t.TempDir(), "state.db")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(b.path), "state.json"), []byte(`{"tasks": {"old": {"id": "old"}, "k": {"id": "k", "area": "kith"},
 		"u": {"id": "u", "group": "urgent"}, "ul": {"id": "ul", "group": "urgent", "urgency": "low"},
 		"l": {"id": "l", "group": "later"}, "w": {"id": "w", "group": "waiting_on_others", "status": "todo"},
 		"wd": {"id": "wd", "group": "waiting_on_others", "status": "done"}}}`), 0o600); err != nil {
@@ -812,8 +875,8 @@ func TestSessionHook(t *testing.T) {
 	if got := b.st.Tasks["t1"].Job.Remote; got != "session_01Abc" {
 		t.Errorf("remote %q, want session_01Abc", got)
 	}
-	if st, err := os.ReadFile(b.path); err != nil || !strings.Contains(string(st), `"remote": "session_01Abc"`) {
-		t.Errorf("remote not saved: %v", err)
+	if st := savedTask(t, b, "t1"); !strings.Contains(st, `"remote":"session_01Abc"`) {
+		t.Errorf("remote not saved: %s", st)
 	}
 
 	// A turn that ends before the report shows on the board.

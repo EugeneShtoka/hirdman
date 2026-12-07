@@ -24,8 +24,10 @@
 // without their own), cleanMerged (HIRDMAN_CLEAN_MERGED: "1": a task moving to done with a merged pull request closes its
 // session and removes the pull request's worktree, see cleanMerged; a pull request merging removes its worktree even
 // while its task stays open, see pruneMerged), jiraUpdates (HIRDMAN_JIRA_UPDATES: "1": a session
-// working on a task moves its Jira keys as the work goes, see jiraRule).
-// Env only: HIRDMAN_ADDR (:8787), HIRDMAN_STATE (~/.local/state/hirdman/state.json).
+// working on a task moves its Jira keys as the work goes, see jiraRule), closedDir (HIRDMAN_CLOSED_DIR: a folder, ~/ allowed,
+// that keeps a Markdown copy of every done or dropped task, <id>.md, see writeClosed; unset is none).
+// Env only: HIRDMAN_ADDR (:8787), HIRDMAN_STATE (~/.local/state/hirdman/state.db: a bbolt database, see save; a new one
+// imports the state.json beside it once).
 // The page's settings form edits config.toml, see handleSaveSettings.
 // Every history entry is also appended to log/<monday>.jsonl next to the state file, one file per week.
 package main
@@ -65,6 +67,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	bolt "go.etcd.io/bbolt"
 )
 
 //go:embed index.html
@@ -161,6 +164,10 @@ type Board struct {
 	path     string
 	logDir   string
 	st       State
+	db       *bolt.DB          // the state at path, opened by store
+	saved    map[string][]byte // task id -> the JSON last saved, so save writes only the tasks that changed
+	rest     []byte            // the rest of the state as last saved
+	closed   string            // HIRDMAN_CLOSED_DIR: where closed tasks are copied as Markdown, see writeClosed; empty is off
 	home     string
 	terminal []string // HIRDMAN_TERMINAL: a [hosts] name, or a command line; empty is the wezterm mux
 	window   bool     // wezterm: a session gets its own window, not a tab
@@ -775,16 +782,38 @@ func env(k, def string) string {
 	return def
 }
 
+// The state's bbolt buckets: tasks holds each task's JSON by its id, board the rest of the state under restKey.
+var tasksBucket, restBucket, restKey = []byte("tasks"), []byte("board"), []byte("state")
+
+// store is the state's database at path, opened on first use; callers hold mu, or own b before it serves.
+func (b *Board) store() (*bolt.DB, error) {
+	if b.db != nil {
+		return b.db, nil
+	}
+	// The timeout makes a second board on the same state fail rather than wait on its lock.
+	db, err := bolt.Open(b.path, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		_, errTasks := tx.CreateBucketIfNotExists(tasksBucket)
+		_, errRest := tx.CreateBucketIfNotExists(restBucket)
+		return errors.Join(errTasks, errRest)
+	}); err != nil {
+		return nil, fmt.Errorf("store: %w", errors.Join(err, db.Close()))
+	}
+	b.db = db
+	return db, nil
+}
+
 func (b *Board) load() error {
 	b.st = State{Brief: map[string]any{}, Tasks: map[string]*Task{}, JiraSeen: map[string][]string{}}
-	data, err := os.ReadFile(b.path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	b.saved, b.rest = map[string][]byte{}, nil
+	if err := b.read(); err != nil {
 		return fmt.Errorf("load: %w", err)
 	}
-	if err := json.Unmarshal(data, &b.st); err != nil {
+	legacy, err := b.readLegacy()
+	if err != nil {
 		return fmt.Errorf("load: %w", err)
 	}
 	// A task's area is required; ones from before that are work. The gone groups load as what replaced them.
@@ -807,24 +836,197 @@ func (b *Board) load() error {
 			t.Group = ""
 		}
 		defaultLevels(t)
+		if _, err := os.Stat(filepath.Join(b.closed, t.ID+".md")); b.closed != "" && os.IsNotExist(err) {
+			b.writeClosed(t) // a task closed before HIRDMAN_CLOSED_DIR was set, or whose copy was removed
+		}
+	}
+	if legacy != "" {
+		if err := b.save(); err != nil {
+			return fmt.Errorf("load: %w", err)
+		}
+		if err := os.Rename(legacy, legacy+".imported"); err != nil {
+			return fmt.Errorf("load: %w", err)
+		}
+		log.Printf("imported %s into %s", legacy, b.path)
 	}
 	return nil
 }
 
-// save writes atomically; callers hold mu.
+// read reads the store into the board: the rest of the state, then each task; a new store has neither.
+func (b *Board) read() error {
+	db, err := b.store()
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	if err := db.View(func(tx *bolt.Tx) error {
+		rest := tx.Bucket(restBucket).Get(restKey)
+		if rest == nil {
+			return nil
+		}
+		b.rest = bytes.Clone(rest)
+		if err := json.Unmarshal(rest, &b.st); err != nil {
+			return fmt.Errorf("the board's state: %w", err)
+		}
+		b.st.Tasks = map[string]*Task{}
+		return tx.Bucket(tasksBucket).ForEach(func(id, data []byte) error {
+			t := &Task{}
+			if err := json.Unmarshal(data, t); err != nil {
+				return fmt.Errorf("task %s: %w", id, err)
+			}
+			b.st.Tasks[string(id)], b.saved[string(id)] = t, bytes.Clone(data)
+			return nil
+		})
+	}); err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	return nil
+}
+
+// readLegacy reads into a new store the state.json beside it, the board's state from before the store, and returns
+// its path for load to save and set aside; "" when there is none to import.
+func (b *Board) readLegacy() (string, error) {
+	legacy := filepath.Join(filepath.Dir(b.path), "state.json")
+	if b.rest != nil || legacy == b.path {
+		return "", nil
+	}
+	data, err := os.ReadFile(legacy) //nolint:gosec // the state's own folder
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("readLegacy: %w", err)
+	}
+	if err := json.Unmarshal(data, &b.st); err != nil {
+		return "", fmt.Errorf("readLegacy: %s: %w", legacy, err)
+	}
+	return legacy, nil
+}
+
+// changes is what save writes: the rest of the state, and the tasks changed or gone since the last save.
+func (b *Board) changes() (rest []byte, changed map[string][]byte, gone []string, err error) {
+	st := b.st
+	st.Tasks = nil
+	if rest, err = json.Marshal(st); err != nil {
+		return nil, nil, nil, fmt.Errorf("changes: %w", err)
+	}
+	changed = map[string][]byte{}
+	for id, t := range b.st.Tasks {
+		data, err := json.Marshal(t)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("changes: %w", err)
+		}
+		if !bytes.Equal(data, b.saved[id]) {
+			changed[id] = data
+		}
+	}
+	for id := range b.saved {
+		if b.st.Tasks[id] == nil {
+			gone = append(gone, id)
+		}
+	}
+	return rest, changed, gone, nil
+}
+
+// save writes, in one transaction, the tasks that changed since the last save and the rest of the state if it
+// changed, and drops the tasks gone from the board; callers hold mu.
 func (b *Board) save() error {
-	data, err := json.MarshalIndent(b.st, "", "  ")
+	db, err := b.store()
 	if err != nil {
 		return fmt.Errorf("save: %w", err)
 	}
-	tmp := b.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	restData, changed, gone, err := b.changes()
+	if err != nil {
 		return fmt.Errorf("save: %w", err)
 	}
-	if err := os.Rename(tmp, b.path); err != nil {
+	if len(changed) == 0 && len(gone) == 0 && bytes.Equal(restData, b.rest) {
+		return nil
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		tasks := tx.Bucket(tasksBucket)
+		for id, data := range changed {
+			if err := tasks.Put([]byte(id), data); err != nil {
+				return fmt.Errorf("task %s: %w", id, err)
+			}
+		}
+		for _, id := range gone {
+			if err := tasks.Delete([]byte(id)); err != nil {
+				return fmt.Errorf("task %s: %w", id, err)
+			}
+		}
+		if err := tx.Bucket(restBucket).Put(restKey, restData); err != nil {
+			return fmt.Errorf("the board's state: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return fmt.Errorf("save: %w", err)
+	}
+	if b.saved == nil {
+		b.saved = map[string][]byte{}
+	}
+	b.rest = restData
+	for id, data := range changed {
+		b.saved[id] = data
+		b.writeClosed(b.st.Tasks[id])
+	}
+	for _, id := range gone {
+		delete(b.saved, id)
+		b.writeClosed(&Task{ID: id})
 	}
 	return nil
+}
+
+// writeClosed keeps <HIRDMAN_CLOSED_DIR>/<id>.md, a Markdown copy of t readable outside the board, while t is done or dropped,
+// and removes it otherwise. It is only a copy, so a failure is logged, not returned.
+func (b *Board) writeClosed(t *Task) {
+	if b.closed == "" || !filepath.IsLocal(t.ID) {
+		return
+	}
+	path := filepath.Join(b.closed, t.ID+".md")
+	var err error
+	if t.Status == "done" || t.Status == "dropped" {
+		if err = os.MkdirAll(b.closed, 0o700); err == nil {
+			err = os.WriteFile(path, closedMarkdown(t), 0o600)
+		}
+	} else if err = os.Remove(path); os.IsNotExist(err) {
+		err = nil
+	}
+	if err != nil {
+		log.Printf("writeClosed: %v", err)
+	}
+}
+
+// closedMarkdown is t as a Markdown page: its title, fields, story and history.
+func closedMarkdown(t *Task) []byte {
+	var s strings.Builder
+	fmt.Fprintf(&s, "# %s\n\n", cmp.Or(t.Title, t.ID))
+	field := func(name, value string) {
+		if value != "" {
+			fmt.Fprintf(&s, "- **%s:** %s\n", name, value)
+		}
+	}
+	field("id", t.ID)
+	field("status", t.Status)
+	if t.DoneAt != nil {
+		field("closed", t.DoneAt.Format(time.DateOnly))
+	}
+	field("area", t.Area)
+	field("since", t.Since)
+	field("who", t.Who)
+	field("jira", strings.Join(t.Jira, ", "))
+	field("tags", strings.Join(t.Tags, ", "))
+	for _, l := range t.Links {
+		field("link", "["+cmp.Or(l["label"], l["url"])+"]("+l["url"]+")")
+	}
+	if t.Summary != "" {
+		s.WriteString("\n" + t.Summary + "\n")
+	}
+	if len(t.History) > 0 {
+		s.WriteString("\n## History\n")
+	}
+	for _, e := range t.History {
+		fmt.Fprintf(&s, "\n### %s · %s · %s\n\n%s\n", e.At.Format("2006-01-02 15:04"), e.Actor, e.Kind, e.Text)
+	}
+	return []byte(s.String())
 }
 
 // saveOrLog is save for the background loops, which have nobody to answer; callers hold mu.
@@ -2542,7 +2744,7 @@ func main() { //nolint:funlen // one setup step after another
 	home, _ := os.UserHomeDir()
 	confDir, _ := os.UserConfigDir()
 	addr := env("HIRDMAN_ADDR", ":8787")
-	path := env("HIRDMAN_STATE", filepath.Join(home, ".local", "state", "hirdman", "state.json"))
+	path := env("HIRDMAN_STATE", filepath.Join(home, ".local", "state", "hirdman", "state.db"))
 	confPath := env("HIRDMAN_CONFIG", filepath.Join(confDir, "hirdman", "config.toml"))
 	conf, err := loadConfig(confPath)
 	if err != nil {
@@ -2556,6 +2758,7 @@ func main() { //nolint:funlen // one setup step after another
 		window:   os.Getenv("HIRDMAN_SESSION_IN") == "window",
 		clean:    os.Getenv("HIRDMAN_CLEAN_MERGED") == "1",
 		jira:     os.Getenv("HIRDMAN_JIRA_UPDATES") == "1",
+		closed:   os.Getenv("HIRDMAN_CLOSED_DIR"),
 		selfURL:  env("HIRDMAN_URL", "http://localhost"+addr),
 		triage:   make(chan struct{}, 1),
 		wake:     make(chan struct{}, 1),
@@ -2563,6 +2766,9 @@ func main() { //nolint:funlen // one setup step after another
 		confPath: confPath,
 		env:      base,
 		restart:  make(chan struct{}, 1),
+	}
+	if b.closed == "~" || strings.HasPrefix(b.closed, "~/") {
+		b.closed = filepath.Join(home, b.closed[1:])
 	}
 	if slices.Equal(b.terminal, []string{"wezterm"}) {
 		b.terminal = nil
@@ -2664,6 +2870,7 @@ type Config struct {
 	SessionIn   string               `toml:"sessionIn,omitempty"`
 	CleanMerged string               `toml:"cleanMerged,omitempty"`
 	JiraUpdates string               `toml:"jiraUpdates,omitempty"`
+	ClosedDir   string               `toml:"closedDir,omitempty"`
 	IssueURL    string               `toml:"issueUrl,omitempty"`
 	PRURL       string               `toml:"prUrl,omitempty"`
 	URL         string               `toml:"url,omitempty"`
@@ -2679,7 +2886,7 @@ type Config struct {
 func (c *Config) settings() map[string]*string {
 	return map[string]*string{"HIRDMAN_BRIEF_EVERY": &c.BriefEvery, "HIRDMAN_PULL": &c.Pull, "HIRDMAN_JIRA_POLL": &c.JiraPoll, "HIRDMAN_GITHUB_POLL": &c.GitHubPoll,
 		"HIRDMAN_ISSUE_KEY": &c.IssueKey, "HIRDMAN_TERMINAL": &c.Terminal,
-		"HIRDMAN_SESSION_IN": &c.SessionIn, "HIRDMAN_CLEAN_MERGED": &c.CleanMerged, "HIRDMAN_JIRA_UPDATES": &c.JiraUpdates, "HIRDMAN_ISSUE_URL": &c.IssueURL,
+		"HIRDMAN_SESSION_IN": &c.SessionIn, "HIRDMAN_CLEAN_MERGED": &c.CleanMerged, "HIRDMAN_JIRA_UPDATES": &c.JiraUpdates, "HIRDMAN_CLOSED_DIR": &c.ClosedDir, "HIRDMAN_ISSUE_URL": &c.IssueURL,
 		"HIRDMAN_PR_URL": &c.PRURL, "HIRDMAN_URL": &c.URL}
 }
 
@@ -2956,7 +3163,7 @@ func (b *Board) headless() bool {
 	return false
 }
 
-// seedLog creates the week files on their first start, from the history state.json already holds.
+// seedLog creates the week files on their first start, from the history the state already holds.
 func (b *Board) seedLog() error {
 	if _, err := os.Stat(b.logDir); !os.IsNotExist(err) {
 		return nil
