@@ -106,10 +106,10 @@ func TestAreas(t *testing.T) {
 		t.Fatal(err)
 	}
 	two, three := 2, 3
-	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "", "https://github.com/o/work/pull/", Use{}, 6 * time.Hour, &three},
-		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "2", "https://kith/issues/", "https://kith/pull/", Use{}, time.Hour, &two},
-		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "", "https://env/pull/", Use{}, 6 * time.Hour, &three},
-		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "", "https://env/pull/", Use{}, 0, &three}}
+	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "", "https://github.com/o/work/pull/", Use{}, nil, 6 * time.Hour, &three},
+		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "2", "https://kith/issues/", "https://kith/pull/", Use{}, nil, time.Hour, &two},
+		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "", "https://env/pull/", Use{}, nil, 6 * time.Hour, &three},
+		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "", "https://env/pull/", Use{}, nil, 0, &three}}
 	if !reflect.DeepEqual(areas, want) {
 		t.Errorf("parseAreas = %v, want %v", areas, want)
 	}
@@ -334,6 +334,17 @@ func TestMergePatch(t *testing.T) {
 	}
 	if _, err := mergePatch(cur, map[string]json.RawMessage{"jiraStatus": json.RawMessage(`"Done"`)}); err == nil {
 		t.Error("a jiraStatus that is not a map was accepted")
+	}
+}
+
+func TestMergePatchMeeting(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	met, err := mergePatch(&Task{Meeting: &Meeting{Start: start, URL: "https://meet/x"}}, map[string]json.RawMessage{"meeting": json.RawMessage(`{"brief": "b"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := met.Meeting; !m.Start.Equal(start) || m.URL != "https://meet/x" || m.Brief != "b" {
+		t.Errorf("meeting = %+v, want the brief added and start and url kept", m)
 	}
 }
 
