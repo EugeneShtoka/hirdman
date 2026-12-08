@@ -812,6 +812,72 @@ func TestActKeepsOneSession(t *testing.T) {
 	}
 }
 
+// A question note doesn't hold the session: it is numbered, stays open until an answer names it, and the answer goes
+// to the session, typed into it while it runs, or the session is resumed with it.
+func TestQuestionNotes(t *testing.T) {
+	dir := t.TempDir()
+	// A fake wezterm: pane 7 is r's running session; spawn opens pane 42.
+	fake := "#!/bin/sh\nif [ \"$2\" = list ]; then echo '[{\"pane_id\":7,\"title\":\"✳ r-act\"}]'; exit; fi\n" +
+		"echo \"$@\" >> " + dir + "/calls\nif [ \"$2\" = spawn ]; then echo 42; fi\n"
+	if err := os.WriteFile(filepath.Join(dir, "wezterm"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, areas: []Area{{ID: "work", Name: "Work", Dir: dir}}}
+	b.st.Tasks = map[string]*Task{
+		"r": {ID: "r", Area: "work", Job: &Job{Action: "act", Status: "running", Session: "r-act", Pane: "7", SessionID: "id-r"}},
+		"c": {ID: "c", Area: "work", Job: &Job{Action: "act", Status: "ok", Session: "c-act", SessionID: "id-c"}},
+	}
+	mux := b.routes()
+	post := func(id, path, body string) (int, string) {
+		_ = os.Remove(filepath.Join(dir, "calls"))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/tasks/"+id+"/"+path, strings.NewReader(body)))
+		out, _ := os.ReadFile(filepath.Join(dir, "calls"))
+		return rec.Code, string(out)
+	}
+	last := func(id string) Entry { h := b.st.Tasks[id].History; return h[len(h)-1] }
+
+	post("r", "notes", `{"actor":"agent","kind":"question","text":"Which DB?"}`)
+	post("r", "notes", `{"actor":"agent","kind":"message","text":"carrying on"}`)
+	post("r", "notes", `{"actor":"agent","kind":"question","text":"Port?"}`)
+	if h := b.st.Tasks["r"].History; h[0].Q != 1 || h[1].Q != 0 || h[2].Q != 2 {
+		t.Errorf("numbers %d %d %d, want 1 0 2", h[0].Q, h[1].Q, h[2].Q)
+	}
+	if code, _ := post("r", "answer", `{"question":3,"text":"x"}`); code != 409 {
+		t.Errorf("answer to no such question: %d, want 409", code)
+	}
+	if code, _ := post("r", "answer", `{"question":1,"text":" "}`); code != 400 {
+		t.Errorf("empty answer: %d, want 400", code)
+	}
+	// The session runs: the answer is typed into it.
+	if code, calls := post("r", "answer", `{"question":1,"text":"sqlite"}`); code != 200 ||
+		!strings.HasPrefix(calls, "cli send-text --pane-id 7 -- Eugene answered Q1 (Which DB?): sqlite\n") || strings.Contains(calls, "spawn") {
+		t.Errorf("answer into a running session: %d, calls %q", code, calls)
+	}
+	if e := last("r"); e.Actor != "eugene" || e.Kind != "answer" || e.Q != 1 || e.Text != "sqlite" {
+		t.Errorf("answer entry %+v", e)
+	}
+	if _, ok := openQuestion(b.st.Tasks["r"], 1); ok {
+		t.Error("Q1 still open after its answer")
+	}
+	if _, ok := openQuestion(b.st.Tasks["r"], 2); !ok {
+		t.Error("Q2 closed by Q1's answer")
+	}
+	if code, _ := post("r", "answer", `{"question":1,"text":"again"}`); code != 409 {
+		t.Errorf("second answer to Q1: %d, want 409", code)
+	}
+	// The session closed: it is resumed with the answer.
+	post("c", "notes", `{"actor":"agent","kind":"question","text":"Ship it?"}`)
+	if code, calls := post("c", "answer", `{"question":1,"text":"yes"}`); code != 200 || !strings.Contains(calls, " --resume id-c ") ||
+		!strings.Contains(calls, "Eugene answered Q1 (Ship it?): yes") {
+		t.Errorf("answer to a closed session: %d, calls %q; want it resumed with the answer", code, calls)
+	}
+	if j := b.st.Tasks["c"].Job; j.Status != "running" || j.Pane != "42" {
+		t.Errorf("c's job = %+v, want running in pane 42", j)
+	}
+}
+
 // A Jira update's headless run ends with the task still holding its session, so Act goes on in it, not in a new one.
 func TestUpdateKeepsSession(t *testing.T) {
 	dir := t.TempDir()
@@ -2444,11 +2510,15 @@ func TestMCP(t *testing.T) {
 	if res := tool("note_task", `{"task":"t1","text":"fixed the flake"}`); res["isError"] != false {
 		t.Errorf("note_task: %v", res)
 	}
+	if res := tool("note_task", `{"task":"t1","text":"Which DB?","kind":"question"}`); res["isError"] != false ||
+		res["content"].([]any)[0].(map[string]any)["text"] != "ok, asked as Q1" {
+		t.Errorf("note_task question: %v", res)
+	}
 	if res := tool("update_task", `{"task":"t1","fields":{"status":"waiting","waitingFor":"PR review","title":"Flaky test","tags":["ci"]}}`); res["isError"] != false {
 		t.Errorf("update_task: %v", res)
 	}
 	tk := b.st.Tasks["t1"]
-	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || tk.Title != "Flaky test" || !slices.Equal(tk.Tags, []string{"ci"}) || len(tk.History) != 2 ||
+	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || tk.Title != "Flaky test" || !slices.Equal(tk.Tags, []string{"ci"}) || len(tk.History) != 3 ||
 		tk.History[0] != (Entry{At: tk.History[0].At, Actor: "agent", Kind: "message", Text: "fixed the flake"}) {
 		t.Errorf("task %+v", tk)
 	}

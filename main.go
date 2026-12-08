@@ -79,8 +79,10 @@ var indexHTML []byte
 type Entry struct {
 	At    time.Time `json:"at"`
 	Actor string    `json:"actor"` // eugene | agent
-	Kind  string    `json:"kind"`  // note | reply | clarify | act | drop | status
+	Kind  string    `json:"kind"`  // note | reply | clarify | act | drop | status | question | answer
 	Text  string    `json:"text"`
+	// Q numbers a question note, Q1, Q2 for the task's life, and names the one an answer note answers; see openQuestion.
+	Q int `json:"q,omitempty"`
 }
 
 // LogEntry is one line of a week file: an entry and the task it belongs to (none for board-level).
@@ -1140,8 +1142,11 @@ func (b *Board) saveOrLog() {
 	}
 }
 
-func (b *Board) note(t *Task, actor, kind, text string) {
-	e := Entry{At: time.Now(), Actor: actor, Kind: kind, Text: text}
+func (b *Board) note(t *Task, actor, kind, text string) { b.noteQ(t, actor, kind, text, 0) }
+
+// noteQ adds a history entry with question number q, see Entry.Q.
+func (b *Board) noteQ(t *Task, actor, kind, text string, q int) {
+	e := Entry{At: time.Now(), Actor: actor, Kind: kind, Text: text, Q: q}
 	t.History = append(t.History, e)
 	t.UpdatedAt = time.Now()
 	b.archive(&LogEntry{Entry: e, Task: t.ID, Title: t.Title, Area: t.Area})
@@ -1526,7 +1531,16 @@ func (b *Board) handleNote(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "no such task"})
 		return
 	}
-	b.note(t, e.Actor, e.Kind, e.Text)
+	q := 0
+	if e.Kind == "question" { // a question that doesn't hold the session: it goes on, and Eugene answers it by its number
+		for _, h := range t.History {
+			if h.Kind == "question" {
+				q = max(q, h.Q)
+			}
+		}
+		q++
+	}
+	b.noteQ(t, e.Actor, e.Kind, e.Text, q)
 	linkPulls(t, e.Text)
 	// A session's report on its action ends the job; the session itself stays open. "claude" is the actor's name before the rename,
 	// which skills and sessions started before it still post.
@@ -1775,12 +1789,51 @@ func answerText(question json.RawMessage, answers map[string]string) string {
 	return strings.Join(lines, "\n")
 }
 
+// openQuestion is t's question note number q while no answer note names it.
+func openQuestion(t *Task, q int) (Entry, bool) {
+	var asked Entry
+	for _, e := range t.History {
+		switch {
+		case e.Q != q:
+		case e.Kind == "question":
+			asked = e
+		case e.Kind == "answer":
+			return Entry{}, false
+		}
+	}
+	return asked, asked.Q != 0
+}
+
+// answerQuestion answers question note q with text: the answer goes into the history and to the task's session, typed
+// into it while it runs, else it is continued or resumed on it, as a press of Act would. Callers hold mu.
+func (b *Board) answerQuestion(t *Task, q int, text string) (int, error) {
+	asked, ok := openQuestion(t, q)
+	if !ok {
+		return 409, fmt.Errorf("no open question Q%d on this task", q)
+	}
+	if strings.TrimSpace(text) == "" {
+		return 400, errors.New("write the answer")
+	}
+	b.noteQ(t, "eugene", "answer", text, q)
+	msg := fmt.Sprintf("Eugene answered Q%d (%s): %s", q, asked.Text, text)
+	if !b.busy(t) {
+		b.start(t, actRequest{Action: "act", Comment: msg})
+	} else if b.sessionPane(t.Job) {
+		if err := b.sendText(t.Job.Pane, msg); err != nil {
+			b.note(t, "agent", "session", "Could not pass the answer to the session: "+err.Error())
+		}
+	} // a headless run: the task's next session reads the answer in its history
+	return 200, nil
+}
+
 // handleAnswer answers the question a task's session waits on: {"answers": {question: answer}}, an answer being an
 // option's label, several joined by ", " as the agent's own prompt does, or Eugene's own words. No answers hand the
-// question back to the session's terminal.
+// question back to the session's terminal. {"question": n, "text": answer} answers question note Qn instead.
 func (b *Board) handleAnswer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Answers map[string]string `json:"answers"`
+		Answers  map[string]string `json:"answers"`
+		Question int               `json:"question"`
+		Text     string            `json:"text"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
@@ -1790,6 +1843,18 @@ func (b *Board) handleAnswer(w http.ResponseWriter, r *http.Request) {
 	defer b.mu.Unlock()
 	id := r.PathValue("id")
 	t, ok := b.st.Tasks[id]
+	if ok && req.Question > 0 {
+		if code, err := b.answerQuestion(t, req.Question, req.Text); err != nil {
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := b.save(); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, t)
+		return
+	}
 	ch := b.asks[id]
 	if !ok || ch == nil || t.Job == nil {
 		writeJSON(w, 409, map[string]string{"error": "no question is waiting on this task"})
@@ -2078,10 +2143,14 @@ func (b *Board) prompt(t *Task, req actRequest) (string, error) {
 			"When the action is done, post your report once, 2-4 plain lines saying what you did, what was sent or drafted, and links; "+
 			"it goes into the task's history and marks the job finished:\n"+
 			"  jq -n --arg text '...' '{actor: \"agent\", kind: \"%[3]s\", text: $text}' | curl -s -X POST %[1]s/api/tasks/%[2]s/notes -H 'Content-Type: application/json' -d @-\n"+
-			"Then stay open for Eugene. To ask him something, use the hirdman MCP server's ask_board tool with task %[2]q: he answers on the task's card.\n", b.selfURL, t.ID, req.Action)
+			"Then stay open for Eugene. To ask him something, use the hirdman MCP server's ask_board tool with task %[2]q: he answers on the task's card.\n"+questionRule, b.selfURL, t.ID, req.Action)
 	}
 	return sb.String(), nil
 }
+
+// questionRule is how a session asks Eugene without waiting, see answerQuestion.
+const questionRule = "A question you can work around needn't wait: post it as a note of kind \"question\" (note_task with kind question), " +
+	"carry on with what doesn't depend on it, and his answer comes into this session.\n"
 
 // start runs the agent on t; callers hold mu. A Jira update runs headless; a button press gets an
 // interactive session in the wezterm mux server, which outlives a board restart and can be attached to.
@@ -2493,6 +2562,7 @@ const mcpInstructions = "Hirdman is Eugene's task board. A conversation it start
 	"conversation, whether it goes on in the board's pane or was resumed elsewhere (claude --resume, claude.ai). So from then on, " +
 	"end every turn that did more work on the task with note_task: 1-3 plain lines on what changed; and call update_task when " +
 	"its status, waitingFor, story, Eugene's next step, title or labels changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
+	"A question you can work around goes in note_task with kind question instead: carry on, and his answer comes into the conversation. " +
 	"In a conversation the board did not start on a task, leave these tools alone."
 
 var mcpTools = func() []map[string]any {
@@ -2502,8 +2572,11 @@ var mcpTools = func() []map[string]any {
 			"type": "object", "properties": props, "required": slices.Sorted(maps.Keys(props))}}
 	}
 	return []map[string]any{
-		tool("note_task", "Add an entry to a Hirdman task's history.",
-			map[string]any{"task": str("the task's id"), "text": str("1-3 plain lines on what changed")}),
+		{"name": "note_task", "description": "Add an entry to a Hirdman task's history. Kind question asks Eugene without waiting: " +
+			"the board numbers it (Q1, Q2, ...) and returns the number; carry on with what doesn't depend on it, and his answer comes into this session.",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"task", "text"}, "properties": map[string]any{
+				"task": str("the task's id"), "text": str("1-3 plain lines on what changed, or the question"),
+				"kind": map[string]any{"type": "string", "enum": []string{"message", "question"}, "description": "message, the default, or question"}}}},
 		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, next (what Eugene has to do next, one line), "+
 			"title (a short name of the thing), who, urgency and importance (high|medium|low), tags (the card's labels), jira (its keys), "+
 			"links ([{label, url}]), triggers, meeting ({start, end, url, brief, notes}, merged per field); a list replaces the task's. As the board's PUT /api/tasks/{id} does.",
@@ -2596,6 +2669,7 @@ func (b *Board) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments       struct {
 				Task      string          `json:"task"`
 				Text      string          `json:"text"`
+				Kind      string          `json:"kind"`
 				Fields    json.RawMessage `json:"fields"`
 				Questions json.RawMessage `json:"questions"`
 			} `json:"arguments"`
@@ -2626,7 +2700,7 @@ func (b *Board) handleMCP(w http.ResponseWriter, r *http.Request) {
 			b.callAsk(w, r, req.ID, p.Arguments.Task, p.Arguments.Questions, p.Meta.ProgressToken)
 			return
 		}
-		text, failed := b.callTool(r.Context(), p.Name, p.Arguments.Task, p.Arguments.Text, p.Arguments.Fields)
+		text, failed := b.callTool(r.Context(), p.Name, p.Arguments.Task, p.Arguments.Text, p.Arguments.Kind, p.Arguments.Fields)
 		reply["result"] = map[string]any{"isError": failed, "content": []any{map[string]any{"type": "text", "text": text}}}
 	default:
 		reply["error"] = map[string]any{"code": -32601, "message": "no method " + req.Method}
@@ -2636,7 +2710,7 @@ func (b *Board) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 // callTool runs an MCP tool through the API's own handlers, so it keeps their rules (history entries, the job's end,
 // field checks); it returns "ok" or what went wrong.
-func (b *Board) callTool(ctx context.Context, name, task, text string, fields json.RawMessage) (string, bool) {
+func (b *Board) callTool(ctx context.Context, name, task, text, kind string, fields json.RawMessage) (string, bool) {
 	if name != "note_task" && name != "update_task" {
 		return "no tool " + name, true
 	}
@@ -2648,8 +2722,15 @@ func (b *Board) callTool(ctx context.Context, name, task, text string, fields js
 	}
 	rec := httptest.NewRecorder()
 	if name == "note_task" {
-		body, _ := json.Marshal(map[string]string{"actor": "agent", "kind": "message", "text": text}) //nolint:errchkjson // strings only
+		if kind != "question" {
+			kind = "message"
+		}
+		body, _ := json.Marshal(map[string]string{"actor": "agent", "kind": kind, "text": text}) //nolint:errchkjson // strings only
 		b.handleNote(rec, toolRequest(ctx, task, body))
+		var t Task
+		if kind == "question" && rec.Code < 400 && json.Unmarshal(rec.Body.Bytes(), &t) == nil && len(t.History) > 0 {
+			return fmt.Sprintf("ok, asked as Q%d", t.History[len(t.History)-1].Q), false
+		}
 	} else {
 		b.handleUpsert(rec, toolRequest(ctx, task, fields))
 	}
