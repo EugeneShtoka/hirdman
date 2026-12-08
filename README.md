@@ -177,7 +177,7 @@ takes the answer as `{"messages": [{"event_id", "body"}]}` (kith's `read_room`).
 | Key | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | | `HIRDMAN_ADDR` | `:8787` | Listen address (env only) |
-| | `HIRDMAN_STATE` | `~/.local/state/hirdman/state.json` | State file; logs live next to it (env only) |
+| | `HIRDMAN_STATE` | `~/.local/state/hirdman/state.db` | State database (bbolt); logs live next to it. A new one imports the `state.json` beside it once, renaming that to `state.json.imported` (env only) |
 | | `HIRDMAN_CONFIG` | `~/.config/hirdman/config.toml` | This file (env only) |
 | `url` | `HIRDMAN_URL` | `http://localhost` + `HIRDMAN_ADDR` | How sessions reach the board |
 | `terminal` | `HIRDMAN_TERMINAL` | wezterm mux | A terminal command the session is appended to, e.g. `kitty`, `alacritty -e` |
@@ -189,6 +189,8 @@ takes the answer as `{"messages": [{"event_id", "body"}]}` (kith's `read_room`).
 | `issueUrl`, `prUrl` | `HIRDMAN_ISSUE_URL`, `HIRDMAN_PR_URL` | none | Link bases for issue keys and `#PR` numbers on the page, for areas without their own; an area without `prUrl` first takes its folder's GitHub `origin` |
 | `cleanMerged` | `HIRDMAN_CLEAN_MERGED` | off | `"1"`: a task done with a merged pull request closes its session and removes the worktree |
 | `jiraUpdates` | `HIRDMAN_JIRA_UPDATES` | off | `"1"`: a session acting on a task with Jira keys moves them as the work goes: In Progress at the start, QA - Staging once on staging (see `jiraRule`) |
+| `closedPath` | `HIRDMAN_CLOSED_PATH` | none | Where every done or dropped task is kept as a file readable outside the board, e.g. `~/notes/hirdman/{area}/{year}-{month}/{id}.md`. Placeholders: `{id}`, `{title}`, `{area}`, `{status}`, `{urgency}`, `{importance}`, `{source}`, `{who}`, and from when it closed `{date}`, `{year}`, `{month}`, `{day}`, `{week}` (its Monday). The file moves when one of them changes, and goes when the task reopens or is deleted |
+| `closedTemplate` | `HIRDMAN_CLOSED_TEMPLATE` | built-in Markdown | A Go [text/template](https://pkg.go.dev/text/template) file a copy is written with. It gets the task (`.Title`, `.Status`, `.DoneAt`, `.Summary`, `.Jira`, `.Links`, `.History`...) and `join`; the built-in one is `closedFormat` in `main.go` |
 
 The comment at the top of `main.go` documents each one in full.
 

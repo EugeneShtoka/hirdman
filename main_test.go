@@ -19,7 +19,119 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
+
+// savedTask is task id as b's store holds it.
+func savedTask(t *testing.T, b *Board, id string) string {
+	t.Helper()
+	var data []byte
+	if err := b.db.View(func(tx *bolt.Tx) error {
+		data = bytes.Clone(tx.Bucket(tasksBucket).Get([]byte(id)))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A new store imports the state.json beside it once; a save writes the tasks that changed and drops the gone ones, and
+// keeps a copy of each closed task at its closedPath, moving it when a value in the path changes.
+func TestStore(t *testing.T) {
+	dir := t.TempDir()
+	closed := filepath.Join(dir, "closed")
+	legacy := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(legacy, []byte(`{"brief": {"day": "mon"}, "tasks": {"a": {"id": "a", "title": "A", "status": "todo"},
+		"c": {"id": "c", "title": "C", "status": "done", "urgency": "high", "doneAt": "2026-12-08T10:00:00Z", "jira": ["X-1"],
+		"links": [{"url": "https://x/1"}], "history": [{"actor": "agent", "kind": "act", "text": "merged #3"}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := copyTemplate("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Board{path: filepath.Join(dir, "state.db"), closed: filepath.Join(closed, "{year}-{month}", "{urgency}-{id}.md"), copyTmpl: tmpl}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(legacy + ".imported"); err != nil || len(b.st.Tasks) != 2 || b.st.Brief["day"] != "mon" {
+		t.Fatalf("import: %v, %d tasks, brief %v", err, len(b.st.Tasks), b.st.Brief)
+	}
+	copies := func() []string {
+		var got []string
+		_ = filepath.WalkDir(closed, func(path string, d os.DirEntry, _ error) error {
+			if d != nil && !d.IsDir() {
+				rel, _ := filepath.Rel(closed, path)
+				got = append(got, rel)
+			}
+			return nil
+		})
+		return got
+	}
+	if got := copies(); !slices.Equal(got, []string{"2026-12/high-c.md"}) {
+		t.Errorf("copies %v, want the closed task's alone", got)
+	}
+	if md, err := os.ReadFile(filepath.Join(closed, "2026-12", "high-c.md")); err != nil || !strings.HasPrefix(string(md), "# C\n") ||
+		!strings.Contains(string(md), "- **jira:** X-1") || !strings.Contains(string(md), "[https://x/1](https://x/1)") ||
+		!strings.Contains(string(md), "· agent · act\n\nmerged #3") {
+		t.Errorf("c's copy: %v\n%s", err, md)
+	}
+
+	b.st.Tasks["c"].Urgency = "low" // moves its copy
+	b.st.Tasks["a"].Status, b.st.Tasks["a"].UpdatedAt = "dropped", time.Date(2026, 11, 2, 0, 0, 0, 0, time.Local)
+	if err := b.save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := copies(); !slices.Equal(got, []string{"2026-11/medium-a.md", "2026-12/low-c.md"}) {
+		t.Errorf("copies %v, want a's and c's moved one", got)
+	}
+	b.st.Tasks["c"].Status = "todo" // reopened
+	delete(b.st.Tasks, "a")
+	if err := b.save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := copies(); len(got) != 0 {
+		t.Errorf("copies %v, want none: one task gone, one reopened", got)
+	}
+	if err := b.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = &Board{path: b.path}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.st.Tasks) != 1 || b.st.Tasks["c"].Status != "todo" || b.st.Brief["day"] != "mon" {
+		t.Errorf("reloaded: %v, brief %v; want c open, brief kept", b.st.Tasks, b.st.Brief)
+	}
+}
+
+// closedPath fills its placeholders with values that can't add or climb a folder; a template file replaces closedFormat.
+func TestClosedCopy(t *testing.T) {
+	task := &Task{ID: "x", Title: "a/b: c", Area: "..", Status: "done", Urgency: "high", Importance: "low", UpdatedAt: time.Date(2026, 12, 9, 0, 0, 0, 0, time.Local)}
+	if got := closedPath("/n/{area}/{source}/{week}/{importance}-{title}.md", task); got != "/n/-/brief/2026-12-07/low-a-b: c.md" {
+		t.Errorf("closedPath = %q", got)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "t.tmpl")
+	if err := os.WriteFile(file, []byte(`{{.ID}} {{.Status}} {{join .Jira "+"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := copyTemplate("~/t.tmpl", dir)
+	var out bytes.Buffer
+	if task.Jira = []string{"A-1", "B-2"}; err != nil || tmpl.Execute(&out, task) != nil || out.String() != "x done A-1+B-2" {
+		t.Errorf("template: %v, %q", err, out.String())
+	}
+	b := &Board{home: dir}
+	for _, c := range []Config{{ClosedPath: "notes/{id}.md"}, {ClosedPath: "~/{project}.md"}, {ClosedTmpl: "~/none"}} {
+		if _, err := b.checkConfig(&c); err == nil {
+			t.Errorf("checkConfig(%+v) = nil, want an error", c)
+		}
+	}
+	if _, err := b.checkConfig(&Config{ClosedPath: "~/{area}/{id}.md", ClosedTmpl: "~/t.tmpl"}); err != nil {
+		t.Errorf("checkConfig: %v", err)
+	}
+}
 
 func TestWeekOf(t *testing.T) {
 	for day, want := range map[string]string{
@@ -143,8 +255,8 @@ func TestAreas(t *testing.T) {
 	}
 	// A task saved before areas and levels were required loads as work, medium; the gone groups as levels and status:
 	// "urgent" high urgency, "later" low, "waiting_on_others" an open task waiting (a closed one stays closed).
-	b.path = filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(b.path, []byte(`{"tasks": {"old": {"id": "old"}, "k": {"id": "k", "area": "kith"},
+	b.path = filepath.Join(t.TempDir(), "state.db")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(b.path), "state.json"), []byte(`{"tasks": {"old": {"id": "old"}, "k": {"id": "k", "area": "kith"},
 		"u": {"id": "u", "group": "urgent"}, "ul": {"id": "ul", "group": "urgent", "urgency": "low"},
 		"l": {"id": "l", "group": "later"}, "w": {"id": "w", "group": "waiting_on_others", "status": "todo"},
 		"wd": {"id": "wd", "group": "waiting_on_others", "status": "done"}}}`), 0o600); err != nil {
@@ -812,8 +924,8 @@ func TestSessionHook(t *testing.T) {
 	if got := b.st.Tasks["t1"].Job.Remote; got != "session_01Abc" {
 		t.Errorf("remote %q, want session_01Abc", got)
 	}
-	if st, err := os.ReadFile(b.path); err != nil || !strings.Contains(string(st), `"remote": "session_01Abc"`) {
-		t.Errorf("remote not saved: %v", err)
+	if st := savedTask(t, b, "t1"); !strings.Contains(st, `"remote":"session_01Abc"`) {
+		t.Errorf("remote not saved: %s", st)
 	}
 
 	// A turn that ends before the report shows on the board.
