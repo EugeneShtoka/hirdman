@@ -734,6 +734,9 @@ type ghPull struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
 }
 
 // ghMerge is the part of a pull request onBranch reads.
@@ -1539,6 +1542,25 @@ func pruneWorktree(dir, branch, sha string) (string, error) {
 		return "removed " + name + ", merged; kept branch " + branch, fmt.Errorf("pruneWorktree: %w", err)
 	}
 	return "removed " + name + " and branch " + branch + ", merged", nil
+}
+
+// branchDiff is branch's diff in dir against origin/base, from where they forked: in branch's worktree under
+// dir/.worktrees/, its uncommitted changes too, else branch's commits.
+// shortcut: untracked files don't show; add them with intent-to-add if sessions start leaving work uncommitted.
+func branchDiff(dir, branch, base string) (string, error) {
+	path, _, _, err := worktreeOf(dir, branch)
+	if err != nil {
+		return "", fmt.Errorf("branchDiff: %w", err)
+	}
+	args := []string{"diff", "--merge-base", "origin/" + base}
+	if path == "" {
+		path, args = dir, append(args, branch, "--")
+	}
+	out, err := git(path, args...)
+	if err != nil {
+		return "", fmt.Errorf("branchDiff: %w", err)
+	}
+	return out, nil
 }
 
 // behind is whether head is an ancestor of sha: a branch the pull request moved past (a push from elsewhere)

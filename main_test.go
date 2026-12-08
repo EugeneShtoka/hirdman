@@ -1333,6 +1333,77 @@ func TestPruneWorktree(t *testing.T) {
 	}
 }
 
+// The Diff view shows each open pull request's worktree against its base, uncommitted changes too, or its
+// branch's commits when it has no worktree; a merged one is left out.
+func TestHandleDiff(t *testing.T) {
+	repo, run, tree := gitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(repo, "add", "a.txt")
+	run(repo, "commit", "-q", "-m", "a")
+	run(repo, "update-ref", "refs/remotes/origin/main", "main")
+	wt, _ := tree("feature")
+	write := func(dir, text string) {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(wt, "one\ncommitted\n")
+	run(wt, "commit", "-q", "-am", "feature")
+	write(wt, "one\ncommitted\nuncommitted\n")
+	run(repo, "branch", "plain", "main")
+	plain, _ := tree("tmp")
+	run(plain, "checkout", "-q", "plain")
+	write(plain, "one\nplain\n")
+	run(plain, "commit", "-q", "-am", "plain")
+	run(repo, "worktree", "remove", plain)
+	run(repo, "commit", "-q", "--allow-empty", "-m", "main moved on") // only the branches' own changes show
+
+	bin, dir := t.TempDir(), t.TempDir()
+	gh := `case "$*" in
+*/pulls/1) echo '{"state":"open","head":{"ref":"feature"},"base":{"ref":"main"}}';;
+*/pulls/2) echo '{"state":"open","head":{"ref":"plain"},"base":{"ref":"main"}}';;
+*/pulls/3) echo '{"state":"closed","merged":true,"head":{"ref":"gone"},"base":{"ref":"main"}}';;
+*) exit 1;;
+esac`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\n"+gh+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, areas: []Area{{ID: "a", Dir: repo}}}
+	link := func(n ...int) []map[string]string {
+		var ls []map[string]string
+		for _, i := range n {
+			ls = append(ls, map[string]string{"url": "https://github.com/o/r/pull/" + strconv.Itoa(i)})
+		}
+		return ls
+	}
+	b.st.Tasks = map[string]*Task{"t": {ID: "t", Area: "a", Links: link(1, 2, 3)}, "merged": {ID: "merged", Area: "a", Links: link(3)}}
+	get := func(id string) (int, string) {
+		rec := httptest.NewRecorder()
+		b.routes().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/tasks/"+id+"/diff", nil))
+		return rec.Code, rec.Body.String()
+	}
+
+	code, body := get("t")
+	if code != 200 {
+		t.Fatalf("diff: %d %s", code, body)
+	}
+	var added []string
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			added = append(added, line)
+		}
+	}
+	if want := []string{"+committed", "+uncommitted", "+plain"}; !slices.Equal(added, want) {
+		t.Errorf("added lines %q, want %q in\n%s", added, want, body)
+	}
+	if code, _ := get("merged"); code != 404 {
+		t.Errorf("only a merged pull request: %d, want 404", code)
+	}
+}
+
 func TestCleanMerged(t *testing.T) {
 	repo, _, tree := gitRepo(t)
 	path, sha := tree("feature")
