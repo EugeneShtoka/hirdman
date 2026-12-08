@@ -252,6 +252,7 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
     <div class="toolbar"><b id="fo-pos"></b><span class="hint" id="fo-keys"></span></div>
     <div id="fo-item" style="display:grid;gap:0.5rem"></div>
     <form class="ask" id="fo-ask" hidden></form>
+    <div id="fo-qs"></div>
     <div class="btns" id="fo-btns"></div>
   </section>
   <div class="lanes" id="lanes" role="tabpanel" aria-labelledby="tab-tickets"></div>
@@ -338,7 +339,7 @@ const allOf = (ts, f) => [...new Set(ts.map((t) => t[f] || ""))].sort();
 // The filter narrows the lanes, the progress summary and History by each task field below and tag. It keeps
 // what's unchecked, so a new project, source, person or tag shows up by default; "" is a task with no group, source,
 // person or tag. "Waiting for" lists each person in who; the task's waitingFor sentence is free text and stays on the card.
-let hide = { area: [], status: [], group: [], urgency: [], importance: [], who: [], source: [], tag: [] };
+let hide = { area: [], status: [], group: [], urgency: [], importance: [], who: [], source: [], tag: [], asks: [] };
 // A saved dim the filter no longer has (waitingFor) is dropped, or it would still hide tasks.
 try { for (const [dim, off] of Object.entries(JSON.parse(localStorage.getItem("hide")))) if (dim in hide) hide[dim] = off; } catch {}
 // Waiting for, Source and Tags list only what the tasks of the shown projects have; the fixed dims list every value.
@@ -347,7 +348,8 @@ const filterOpts = (ts = state.tasks.filter((t) => !hide.area.includes(t.area)))
   ["urgency", "Urgency", LEVEL], ["importance", "Importance", LEVEL],
   ["who", "Waiting for", [...allPeople(ts).map((n) => [n, n]), ["", "No one"]]],
   ["source", "Source", allOf(ts, "source").map((v) => [v, SOURCE[v] || v])],
-  ["tag", "Tags", [...allTags(ts).map((g) => [g, g]), ["", "No tag"]]]];
+  ["tag", "Tags", [...allTags(ts).map((g) => [g, g]), ["", "No tag"]]],
+  ["asks", "Agent questions", [["open", "Waiting on you"], ["", "None waiting"]]]];
 // The search keeps a task whose title, story, people, tags and Jira keys hold every word and none of the !words.
 const terms = () => $("search").value.toLowerCase().split(/\s+/).filter((w) => w && w !== "!");
 const found = (t) => {
@@ -356,14 +358,18 @@ const found = (t) => {
 };
 const filtering = () => Object.values(hide).some((v) => v.length) || terms().length > 0;
 // Each filter dim is the task field of that name; a task with several tags or people shows while any of them is checked.
-const valsOf = (t, dim) => dim === "tag" ? t.tags || [] : dim === "who" ? people(t) : [t[dim] || ""];
+const valsOf = (t, dim) => dim === "tag" ? t.tags || [] : dim === "who" ? people(t) : dim === "asks" ? [waitsOnYou(t) ? "open" : ""] : [t[dim] || ""];
 const visible = (t) => found(t) && Object.entries(hide).every(([dim, off]) => {
   const v = valsOf(t, dim);
   return v.length ? v.some((x) => !off.includes(x)) : !off.includes("");
 });
 // Focus is one queue of what needs Eugene, strongest first: a session blocked on his answer, then an owed reply (group
 // waiting_on_you, unless it waits on someone else); then urgency, importance and the oldest since. The filter applies.
-const needsYou = (t) => !closed(t) && (t.job?.question || t.group === "waiting_on_you" && t.status !== "waiting");
+const needsYou = (t) => waitsOnYou(t) || !closed(t) && t.group === "waiting_on_you" && t.status !== "waiting";
+// A question note (kind question, numbered Q1, Q2, ...) is open until an answer note names it; its session went on meanwhile.
+const openQs = (t) => (t.history || []).filter((e) => e.kind === "question" && !t.history.some((a) => a.kind === "answer" && a.q === e.q));
+// An agent question waits on Eugene: the one a session is blocked on, or an open question note.
+const waitsOnYou = (t) => !closed(t) && (!!t.job?.question || openQs(t).length > 0);
 const rank = (v) => ({ high: 0, low: 2 })[v] ?? 1;
 const queue = () => state.tasks.filter((t) => visible(t) && needsYou(t)).sort((a, b) => !!b.job?.question - !!a.job?.question
   || rank(a.urgency) - rank(b.urgency) || rank(a.importance) - rank(b.importance) || (a.since || "~").localeCompare(b.since || "~"));
@@ -384,6 +390,8 @@ function pills(t, link) {
   if (t.urgency && t.urgency !== "medium") out.push(`<span class="pill ${t.urgency === "high" ? "crit" : ""}">urgency ${esc(t.urgency)}</span>`);
   if (t.importance && t.importance !== "medium") out.push(`<span class="pill ${t.importance === "high" ? "warn" : ""}">importance ${esc(t.importance)}</span>`);
   if (t.job && t.job.question) out.push(`<span class="pill warn">Agent asks</span>`);
+  const nq = openQs(t).length;
+  if (nq) out.push(`<span class="pill warn">${nq} open question${nq > 1 ? "s" : ""}</span>`);
   if (running(t)) out.push(session(`<span class="pill run">Agent: ${esc(t.job.action)}…</span>`));
   else if (t.job && t.job.pane) out.push(session(`<span class="pill">session open</span>`));
   else if (t.job && t.job.status === "failed") out.push(`<span class="pill crit">${esc(t.job.action)} failed</span>`);
@@ -476,7 +484,7 @@ function renderFocus() {
   focusAt = Math.max(0, Math.min(i < 0 ? focusAt : i, q.length - 1));
   const t = q[focusAt], ask = t?.job?.question, k = focusKeys;
   // A new item gets a fresh answer form, even when its question reads the same.
-  if (t?.id !== focusId) $("fo-ask")._html = null;
+  if (t?.id !== focusId) $("fo-ask")._html = $("fo-qs")._html = null;
   focusId = t?.id ?? null;
   $("n-focus").textContent = q.length || "";
   put($("fo-pos"), t ? `${focusAt + 1} of ${q.length}` : "Nothing needs you");
@@ -488,6 +496,7 @@ function renderFocus() {
     ${prep ? `<span class="hint">Prep note, ${dm(prep.at)}</span>` : ""}<div class="story">${linkify(prep ? prep.text : t.summary, t.area)}</div>` : "");
   $("fo-ask").hidden = !ask;
   put($("fo-ask"), ask ? askForm(ask) : "");
+  put($("fo-qs"), t ? qForms(t) : "");
   put($("fo-btns"), t ? `${!ask && t.who ? `<button class="btn primary" data-fo="reply" ${running(t) ? "disabled" : ""}>Reply to ${esc(t.who)}</button>` : ""}
     <button class="btn" data-fo="open">Open task</button><button class="btn" data-fo="next">Skip</button><button class="btn danger" data-fo="drop">Drop</button>` : "");
 }
@@ -496,7 +505,7 @@ async function focusDo(what) {
   if (!t) return;
   if (what === "next" || what === "prev") { focusAt += what === "next" ? 1 : -1; focusId = null; return renderFocus(); }
   if (what === "open") { openId = t.id; renderDialog(true); return $("dlg").showModal(); }
-  if (what === "accept") return t.job?.question ? $("fo-ask").requestSubmit() : t.who && !running(t) && focusDo("reply");
+  if (what === "accept") return t.job?.question ? $("fo-ask").requestSubmit() : openQs(t).length ? $("fo-qs").querySelector("input").focus() : t.who && !running(t) && focusDo("reply");
   // reply or drop, as the task dialog sends them
   const r = await fetch(`api/tasks/${encodeURIComponent(t.id)}/act`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: what }) }).catch(() => null);
   if (!r || !r.ok) { $("note").hidden = false; $("note").textContent = (r && (await r.json().catch(() => ({}))).error) || `Couldn't ${what} “${t.title}”.`; return; }
@@ -514,6 +523,7 @@ function renderDialog(fresh) {
     <details class="fold" id="d-story-fold" open><summary><h3>Story</h3></summary><div id="d-story" style="display:grid;gap:0.5rem;margin-top:0.5rem"></div></details>
     <div id="d-refs" style="display:contents"></div>
     <form class="ask" id="d-ask" hidden></form>
+    <div id="d-qs"></div>
     <div class="tagrow" style="gap:0.875rem"><label for="f-area">Project<select id="f-area">${areaOpts(t.area)}</select></label>
       <label for="f-urgency">Urgency<select id="f-urgency">${levelOpts(t.urgency)}</select></label>
       <label for="f-importance">Importance<select id="f-importance">${levelOpts(t.importance)}</select></label></div>
@@ -557,6 +567,7 @@ function renderDialog(fresh) {
   $("d-ask").hidden = !q;
   $("f-resume-row").hidden = busy || !(t.job && t.job.sessionId);
   put($("d-ask"), q ? askForm(q) : "");
+  put($("d-qs"), qForms(t));
   if (document.activeElement !== $("f-area")) $("f-area").value = t.area;
   if (document.activeElement !== $("f-urgency")) $("f-urgency").value = t.urgency || "";
   if (document.activeElement !== $("f-importance")) $("f-importance").value = t.importance || "";
@@ -569,7 +580,7 @@ function renderDialog(fresh) {
   put($("d-why-list"), whyOpen(t).map((r) => `<li>${r}</li>`).join(""));
   put($("d-hist-n"), String((t.history || []).length));
   put($("d-hist"), (t.history || []).slice().reverse().map((e) =>
-    `<li><time title="${esc(e.at)}">${ymd(new Date(e.at)) === today ? hm(e.at) : dm(e.at) + " " + hm(e.at)}</time><span><span class="who">${esc(e.actor)} · ${esc(e.kind)}</span><br><span class="txt">${linkify(e.text, t.area)}</span></span></li>`).join("")
+    `<li><time title="${esc(e.at)}">${ymd(new Date(e.at)) === today ? hm(e.at) : dm(e.at) + " " + hm(e.at)}</time><span><span class="who">${esc(e.actor)} · ${esc(e.kind)}${e.q ? " Q" + e.q : ""}</span><br><span class="txt">${linkify(e.text, t.area)}</span></span></li>`).join("")
     || `<li><time>—</time><span class="hint">Nothing yet.</span></li>`);
   put($("d-busy"), busy ? `<div class="pill run" style="justify-self:start">The agent is working on “${esc(t.job.action)}” since ${hm(t.job.startedAt)}</div>` : "");
   put($("d-btns"), `
@@ -642,6 +653,15 @@ const askForm = (q) => `<h3>The agent asks</h3>${q.questions.map((x, i) => `<fie
   x.options.map((o) => `<label class="opt"><input type="${x.multiSelect ? "checkbox" : "radio"}" name="q${i}" value="${esc(o.label)}"><span>${esc(o.label)}${o.description ? ` <span class="hint">${esc(o.description)}</span>` : ""}</span></label>`).join("")}
   <input type="text" name="q${i}-own" placeholder="Or say it in your words" aria-label="Your own answer to: ${esc(x.question)}"></fieldset>`).join("")}
   <div class="btns"><button class="btn primary" type="submit">Answer</button><button class="btn" type="button" id="ask-term">Answer in the terminal</button></div>`;
+// The open question notes, each answered on its own: the answer goes to the task's session, resumed if it closed.
+const qForms = (t) => openQs(t).map((e) => `<form class="ask" data-q="${e.q}"><fieldset><legend>Q${e.q} · the agent asks, and goes on meanwhile</legend>
+  <div class="story">${linkify(e.text, t.area)}</div><input type="text" name="a" placeholder="Your answer" aria-label="Your answer to Q${e.q}"></fieldset>
+  <div class="btns"><button class="btn primary" type="submit">Answer Q${e.q}</button></div></form>`).join("");
+function answerQ(e, id = openId) {
+  e.preventDefault();
+  const text = e.target.elements.a.value.trim();
+  if (text) sendAnswer({ question: +e.target.dataset.q, text }, id);
+}
 // Several picks join with ", " and own words, as the agent's own prompt sends them; own words replace a single pick.
 function answer(e, id = openId) {
   e.preventDefault();
@@ -652,13 +672,13 @@ function answer(e, id = openId) {
     if (!a) { err.hidden = false; err.textContent = "Answer every question."; return; }
     answers[x.question] = a;
   }
-  sendAnswer(answers, id);
+  sendAnswer({ answers }, id);
 }
-// No answers hand the question back to the session's terminal.
-async function sendAnswer(answers, id = openId) {
+// body is {answers}, no answers handing the question back to the session's terminal, or {question, text} for a question note.
+async function sendAnswer(body, id = openId) {
   const err = $("dlg").open ? $("f-err") : $("note");
   err.hidden = true;
-  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ answers }) }).catch(() => null);
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
   if (!r || !r.ok) { err.hidden = false; err.textContent = (r && (await r.json().catch(() => ({}))).error) || "Couldn't send the answer."; return; }
   apply(r);
 }
@@ -798,7 +818,7 @@ $("dlg").addEventListener("click", (e) => {
   if (ut) return setTriggers(trigsOf().filter((_, i) => i !== +ut.dataset.untrig));
   if (e.target.id === "f-trig-add") return addTrigger();
   if (e.target.id === "f-pick") return $("f-files").click();
-  if (e.target.id === "ask-term") return sendAnswer({});
+  if (e.target.id === "ask-term") return sendAnswer({ answers: {} });
   if (e.target.id === "s-add") return editProjects((ps) => ps.push({}));
   const rp = e.target.closest("[data-unproj]");
   if (rp) return removeProject(+rp.dataset.unproj);
@@ -927,7 +947,7 @@ $("dlg").addEventListener("change", async (e) => {
   if (!r || !r.ok) { $("f-err").hidden = false; $("f-err").textContent = `Couldn't change the ${field}.`; return; }
   apply(r);
 });
-$("dlg").addEventListener("submit", (e) => { if (e.target.id === "new-form") addTask(e); if (e.target.id === "d-ask") answer(e); if (e.target.id === "settings-form") saveSettings(e); });
+$("dlg").addEventListener("submit", (e) => { if (e.target.id === "new-form") addTask(e); if (e.target.id === "d-ask") answer(e); if (e.target.dataset.q) answerQ(e); if (e.target.id === "settings-form") saveSettings(e); });
 $("run-brief").addEventListener("click", async () => {
   $("run-brief").disabled = true;
   const areas = areaList().map(([v]) => v).filter((v) => !hide.area.includes(v));
@@ -1137,9 +1157,9 @@ async function loadLog() {
 $("wk-prev").addEventListener("click", () => { week = addDays(week, -7); loadLog(); });
 $("wk-next").addEventListener("click", () => { week = addDays(week, 7); loadLog(); });
 $("tab-focus").addEventListener("click", () => { history.replaceState(null, "", "#focus"); showTab(); });
-$("focus").addEventListener("submit", (e) => answer(e, focusId));
+$("focus").addEventListener("submit", (e) => e.target.dataset.q ? answerQ(e, focusId) : answer(e, focusId));
 $("focus").addEventListener("click", (e) => {
-  if (e.target.id === "ask-term") return sendAnswer({}, focusId);
+  if (e.target.id === "ask-term") return sendAnswer({ answers: {} }, focusId);
   const b = e.target.closest("[data-fo]");
   if (b && !b.disabled) focusDo(b.dataset.fo);
 });
