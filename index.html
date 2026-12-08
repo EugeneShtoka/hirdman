@@ -230,6 +230,7 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" id="tab-focus" aria-controls="focus">Focus <span class="count" id="n-focus"></span></button>
     <button class="tab" role="tab" id="tab-tickets" aria-controls="lanes">Tickets <span class="count" id="n-tickets"></span></button>
+    <button class="tab" role="tab" id="tab-digest" aria-controls="digest">Digest <span class="count" id="n-digest"></span></button>
     <button class="tab" role="tab" id="tab-meetings" aria-controls="meetings">Meetings <span class="count" id="n-meetings"></span></button>
     <button class="tab" role="tab" id="tab-history" aria-controls="log">History <span class="count" id="n-history"></span></button>
   </div>
@@ -243,6 +244,10 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
     <div class="btns" id="fo-btns"></div>
   </section>
   <div class="lanes" id="lanes" role="tabpanel" aria-labelledby="tab-tickets"></div>
+  <section class="log" id="digest" role="tabpanel" aria-labelledby="tab-digest">
+    <div class="weeknav"><label for="dg-since">Since</label><input type="date" id="dg-since"><b id="dg-label"></b><button class="btn" id="dg-seen">Mark seen</button></div>
+    <ol class="tl" id="dg-list"></ol>
+  </section>
   <section class="log" id="meetings" role="tabpanel" aria-labelledby="tab-meetings"><ol class="tl" id="mt-list"></ol></section>
   <section class="log" id="log" role="tabpanel" aria-labelledby="tab-history">
     <div class="weeknav"><button class="btn" id="wk-prev">‹ Earlier week</button><b id="wk-label"></b><button class="btn" id="wk-next">Later week ›</button></div>
@@ -410,6 +415,7 @@ function render() {
   put($("week"), days.map((d, i) => `<div title="${dm(d)}: ${counts[i]} closed"><i class="${d === today ? "today" : ""}" style="height:${(1.875 * counts[i]) / max}rem"></i><b>${["Su","Mo","Tu","We","Th","Fr","Sa"][new Date(d + "T12:00").getDay()]}</b></div>`).join(""));
 
   $("n-tickets").textContent = total - done;
+  $("n-digest").textContent = digest().length || "";
   $("n-history").textContent = [...state.tasks.filter(visible).flatMap((t) => t.history || []), ...(filtering() ? [] : state.log || [])].filter((e) => ymd(new Date(e.at)) === today).length || "";
 
   const b = state.brief || {};
@@ -664,6 +670,7 @@ async function refresh() {
     // With no tab in the link, the board opens on Focus when its queue has items, else on Tickets: once, on the first read.
     if (pickTab) { pickTab = false; showTab(queue().length ? "focus" : "tickets"); }
     if (!$("log").hidden) loadLog();
+    if (!$("digest").hidden) renderDigest();
   } catch (e) { $("note").hidden = false; $("note").textContent = "Can't reach the board server; what's shown may be out of date."; }
   clearTimeout(poll); poll = setTimeout(refresh, state.tasks.some(running) ? 3000 : 60000); // a minute: what the server closes on its own (a merged pull request) shows while you look
 }
@@ -1008,12 +1015,41 @@ async function saveSettings(e) {
 }
 $("settings").addEventListener("click", async () => { await renderSettings(); $("dlg").showModal(); });
 // A tab picked by hand lives in the URL hash, so a reload or a bookmark keeps it; Tickets has none. "" shows no tab yet.
-const hashTab = () => ({ "#focus": "focus", "#meetings": "meetings", "#history": "history" })[location.hash] || "tickets";
+const hashTab = () => ({ "#focus": "focus", "#digest": "digest", "#meetings": "meetings", "#history": "history" })[location.hash] || "tickets";
 function showTab(tab = hashTab()) {
-  for (const k of ["focus", "tickets", "meetings", "history"]) $("tab-" + k).setAttribute("aria-selected", tab === k);
-  $("focus").hidden = tab !== "focus"; $("meetings").hidden = tab !== "meetings"; $("lanes").hidden = $("toolbar").hidden = tab !== "tickets"; $("log").hidden = tab !== "history";
+  for (const k of ["focus", "tickets", "digest", "meetings", "history"]) $("tab-" + k).setAttribute("aria-selected", tab === k);
+  $("focus").hidden = tab !== "focus"; $("digest").hidden = tab !== "digest"; $("meetings").hidden = tab !== "meetings"; $("lanes").hidden = $("toolbar").hidden = tab !== "tickets"; $("log").hidden = tab !== "history";
   if (tab === "history") loadLog();
+  if (tab === "digest") renderDigest();
 }
+
+// The digest: per task, what moved since the cutoff (the date picked, else when Eugene last marked it seen, else a week
+// back), newest first. It reads the tasks' own histories; session starts and prep runs are how work runs, not what it did.
+const QUIET = ["session", "prep"];
+const since = () => $("dg-since").value ? new Date($("dg-since").value + "T00:00").getTime() : Date.parse(state.seenAt) > 0 ? Date.parse(state.seenAt) : Date.now() - 7 * 864e5;
+function digest() {
+  const cut = since();
+  return state.tasks.filter(visible).map((t) => ({ t, news: (t.history || []).filter((e) => Date.parse(e.at) > cut && !QUIET.includes(e.kind)) }))
+    .filter((d) => d.news.length).sort((a, b) => b.news.at(-1).at.localeCompare(a.news.at(-1).at));
+}
+function renderDigest() {
+  const cut = since();
+  $("dg-label").textContent = `${dm(new Date(cut).toISOString())} ${hm(new Date(cut).toISOString())}${$("dg-since").value ? "" : Date.parse(state.seenAt) > 0 ? " · last marked seen" : " · a week back"}`;
+  $("dg-list").innerHTML = digest().map(({ t, news }) => {
+    const moves = news.filter((e) => e.kind === "status").map((e) => e.text.split(":")[0].split(" → ")); // "prev → next[: why]"
+    const move = moves.length && moves[0][0] !== moves.at(-1)[1] ? `${moves[0][0]} → ${moves.at(-1)[1]}` : t.status;
+    const asks = t.job && t.job.question ? `<br><span class="pill warn">Agent asks</span> ${esc(t.job.question.questions.map((q) => q.question).join(" · "))}` : "";
+    const story = t.summary || "No story recorded yet.";
+    return `<li><time title="${esc(news.at(-1).at)}">${dm(news.at(-1).at)}</time><span><button class="link" data-id="${esc(t.id)}">${esc(t.title)}</button> <span class="pill">${esc(move)}</span> <span class="who">${news.length} new</span>${t.area !== "work" ? ` <span class="pill">${esc(areaName(t.area))}</span>` : ""}${asks}<br><span class="txt">${linkify(story.length > 400 ? story.slice(0, 400) + "…" : story, t.area)}</span></span></li>`;
+  }).join("") || `<li><time>—</time><span class="hint">Nothing moved since then.</span></li>`;
+}
+$("dg-list").addEventListener("click", (e) => { const b = e.target.closest("[data-id]"); if (b) { openId = b.dataset.id; renderDialog(true); $("dlg").showModal(); } });
+$("dg-since").addEventListener("change", () => { renderDigest(); render(); });
+$("dg-seen").addEventListener("click", async () => {
+  const r = await fetch("api/seen", { method: "PUT" }).catch(() => null);
+  if (!r || !r.ok) { $("note").hidden = false; $("note").textContent = "Couldn't mark the digest seen."; return; }
+  state.seenAt = (await r.json()).seenAt; $("dg-since").value = ""; renderDigest(); render();
+});
 
 // History reads one Monday–Sunday week at a time from the server's week files, newest first, grouped by day.
 const mondayOf = (d) => { const m = new Date(d); m.setDate(m.getDate() - (m.getDay() + 6) % 7); return ymd(m); };
@@ -1060,6 +1096,7 @@ document.addEventListener("keydown", (e) => {
 });
 $("tab-tickets").addEventListener("click", () => { history.replaceState(null, "", location.pathname + location.search); showTab(); });
 $("tab-history").addEventListener("click", () => { history.replaceState(null, "", "#history"); showTab(); });
+$("tab-digest").addEventListener("click", () => { history.replaceState(null, "", "#digest"); showTab(); });
 $("tab-meetings").addEventListener("click", () => { history.replaceState(null, "", "#meetings"); showTab(); });
 $("meetings").addEventListener("click", (e) => {
   const b = e.target.closest("[data-id]"); if (!b) return;

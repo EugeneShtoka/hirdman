@@ -169,6 +169,8 @@ type State struct {
 	GitHubOwnSince string `json:"githubOwnSince,omitempty"`
 	// Briefs is, per area id, its last brief run.
 	Briefs map[string]*Job `json:"briefs,omitempty"`
+	// SeenAt is when Eugene last marked the Digest tab seen; the tab shows what moved on the tasks since.
+	SeenAt time.Time `json:"seenAt,omitzero"`
 }
 
 const logCap = 200
@@ -1236,8 +1238,20 @@ func (b *Board) handleState(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(tasks, func(i, j int) bool {
 		return tasks[i].Order < tasks[j].Order || tasks[i].Order == tasks[j].Order && tasks[i].ID < tasks[j].ID
 	})
-	writeJSON(w, 200, map[string]any{"brief": b.st.Brief, "tasks": tasks, "log": b.st.Log, "briefs": b.st.Briefs,
+	writeJSON(w, 200, map[string]any{"brief": b.st.Brief, "tasks": tasks, "log": b.st.Log, "briefs": b.st.Briefs, "seenAt": b.st.SeenAt,
 		"config": map[string]any{"issue": os.Getenv("HIRDMAN_ISSUE_URL"), "pr": os.Getenv("HIRDMAN_PR_URL"), "areas": b.areas}})
+}
+
+// handleSeen marks the Digest tab seen now: it then shows only what moves after this.
+func (b *Board) handleSeen(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.st.SeenAt = time.Now()
+	if err := b.save(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"seenAt": b.st.SeenAt})
 }
 
 func (b *Board) handleBrief(w http.ResponseWriter, r *http.Request) {
@@ -2835,6 +2849,7 @@ func (b *Board) routes() *http.ServeMux {
 	})
 	mux.HandleFunc("GET /api/state", b.handleState)
 	mux.HandleFunc("GET /api/log", b.handleLog)
+	mux.HandleFunc("PUT /api/seen", b.handleSeen)
 	mux.HandleFunc("PUT /api/brief", b.handleBrief)
 	mux.HandleFunc("POST /api/brief/run", b.handleBriefRun)
 	mux.HandleFunc("POST /api/pull", b.handlePull)

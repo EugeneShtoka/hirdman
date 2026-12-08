@@ -133,6 +133,30 @@ func TestClosedCopy(t *testing.T) {
 	}
 }
 
+// Marking the Digest seen is kept in the store, so it outlives a restart.
+func TestSeen(t *testing.T) {
+	b := &Board{path: filepath.Join(t.TempDir(), "state.db")}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	rec := httptest.NewRecorder()
+	b.handleSeen(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/seen", nil))
+	if rec.Code != 200 {
+		t.Fatalf("seen: %d %s", rec.Code, rec.Body)
+	}
+	if err := b.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = &Board{path: b.path}
+	if err := b.load(); err != nil {
+		t.Fatal(err)
+	}
+	if b.st.SeenAt.Before(before) {
+		t.Errorf("reloaded seenAt %v, want after %v", b.st.SeenAt, before)
+	}
+}
+
 func TestWeekOf(t *testing.T) {
 	for day, want := range map[string]string{
 		"2026-11-09": "2026-11-09", // Monday
