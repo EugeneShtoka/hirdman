@@ -149,11 +149,14 @@ type Meeting struct {
 }
 
 // Trigger is a session Eugene sets up ahead: once a pull request the task links reaches branch On, one of the
-// task's Jira keys reaches status JiraStatus, or time At comes (exactly one is set), a session starts on the task to do Do, once.
+// task's Jira keys reaches status JiraStatus, time At comes, or event Event is posted to /api/events (exactly one is set),
+// a session starts on the task to do Do, once.
 type Trigger struct {
 	On         string     `json:"on,omitempty"` // a branch, e.g. development or main
 	JiraStatus string     `json:"jiraStatus,omitempty"`
 	At         *time.Time `json:"at,omitempty"`
+	Event      string     `json:"event,omitempty"`   // e.g. aws-login, keyring-unlocked: something done elsewhere, see handleEvent
+	Arrived    *time.Time `json:"arrived,omitempty"` // when Event came; it fires once the task is free
 	Do         string     `json:"do"`
 	Fired      *time.Time `json:"fired,omitempty"`
 }
@@ -1408,14 +1411,14 @@ func (b *Board) badField(t *Task) string {
 		return "urgency, importance: want high, medium or low"
 	case slices.ContainsFunc(t.Triggers, func(tr Trigger) bool {
 		kinds := 0
-		for _, set := range []bool{strings.TrimSpace(tr.On) != "", strings.TrimSpace(tr.JiraStatus) != "", tr.At != nil} {
+		for _, set := range []bool{strings.TrimSpace(tr.On) != "", strings.TrimSpace(tr.JiraStatus) != "", tr.At != nil, strings.TrimSpace(tr.Event) != ""} {
 			if set {
 				kinds++
 			}
 		}
 		return kinds != 1 || strings.TrimSpace(tr.Do) == ""
 	}):
-		return "triggers: each needs do and one of on (a branch), jiraStatus or at"
+		return "triggers: each needs do and one of on (a branch), jiraStatus, at or event"
 	case t.Meeting != nil && t.Meeting.Start.IsZero():
 		return "meeting: needs start, an RFC 3339 time"
 	}
@@ -1553,6 +1556,27 @@ func (b *Board) handleNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, t)
+}
+
+// handleEvent takes event {name}, something done outside the board (OliveTin's AWS login, a keyring unlock), and fires
+// every trigger waiting for it; a busy task's fires on a later fireTriggers. It answers how many triggers it reached.
+func (b *Board) handleEvent(w http.ResponseWriter, r *http.Request) {
+	name, n, now := r.PathValue("name"), 0, time.Now()
+	b.mu.Lock()
+	for _, t := range b.st.Tasks {
+		for i, tr := range t.Triggers {
+			if tr.Event == name && tr.Fired == nil && tr.Arrived == nil && t.Status != "dropped" {
+				t.Triggers[i].Arrived = &now
+				n++
+			}
+		}
+	}
+	if n > 0 {
+		b.saveOrLog()
+	}
+	b.mu.Unlock()
+	b.fireTriggers(false)
+	writeJSON(w, 200, map[string]int{"triggers": n})
 }
 
 // handleDelete removes the task and its attached files for good; the week's log keeps a line saying so.
@@ -2181,7 +2205,7 @@ func (b *Board) prompt(t *Task, req actRequest) (string, error) {
 	}
 	fmt.Fprintf(&sb, "\nWhat to do: %s\n\nKeep the board current while you work (JSON body, fields merge):\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"status\":\"waiting\",\"waitingFor\":\"PR review\"}'   # todo|doing|waiting|done|dropped; waitingFor: what who owes; start it with \"PR review\" when that is all, and the merge closes the task\n"+
-		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"triggers\":[{\"on\":\"main\",\"do\":\"...\"}]}'   # work left for after the merge: a session starts on the task to do it once a pull request it links reaches that branch (or \"at\": an RFC 3339 time, or \"jiraStatus\"); this replaces task.triggers, so keep the ones it has; the merge doesn't close a task with one not fired yet\n"+
+		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"triggers\":[{\"on\":\"main\",\"do\":\"...\"}]}'   # work left for after the merge: a session starts on the task to do it once a pull request it links reaches that branch (or \"at\": an RFC 3339 time, or \"jiraStatus\", or \"event\": \"aws-login\" or \"keyring-unlocked\", for work halted until Eugene logs in to AWS or unlocks the keyring); this replaces task.triggers, so keep the ones it has; the merge doesn't close a task with one not fired yet\n"+
 		"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"summary\":\"...\"}'    # the story as it stands: what was asked, what is done, what is left; rewrite it whenever the work moves on, not only when the ask changes\n"+"  curl -s -X PUT %[2]s/api/tasks/%[3]s -H 'Content-Type: application/json' -d '{\"next\":\"...\"}'    # what Eugene has to do next, one short line (\"review PR #12\", \"answer the TMDV-1870 question\"); \"\" when nothing\n"+
 		"Keep every field true as the work moves on: status, who, waitingFor (clear it once answered), jiraStatus. The title is a short name of the thing\n"+
 		"(\"TMDV-1870 All Matches sort by time\"): who owes what, since when, answered or not go in those fields; shorten a title that carries them.\n",
@@ -2984,6 +3008,7 @@ func (b *Board) routes() *http.ServeMux {
 	mux.HandleFunc("PUT /api/brief", b.handleBrief)
 	mux.HandleFunc("POST /api/brief/run", b.handleBriefRun)
 	mux.HandleFunc("POST /api/pull", b.handlePull)
+	mux.HandleFunc("POST /api/events/{name}", b.handleEvent)
 	mux.HandleFunc("PUT /api/tasks/{id}", b.handleUpsert)
 	mux.HandleFunc("DELETE /api/tasks/{id}", b.handleDelete)
 	mux.HandleFunc("POST /api/tasks/{id}/combine", b.handleCombine)

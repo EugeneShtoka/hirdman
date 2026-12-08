@@ -808,19 +808,24 @@ func pendingTrigger(t *Task) *Trigger {
 }
 
 // when is what fires tr, as the board shows it.
-func (tr Trigger) when() string {
+func (tr *Trigger) when() string {
 	switch {
 	case tr.At != nil:
 		return "at " + tr.At.Local().Format("2006-01-02 15:04")
 	case tr.JiraStatus != "":
 		return "Jira reaches " + tr.JiraStatus
+	case tr.Event != "":
+		return "event " + tr.Event
 	}
 	return "a pull request reaches " + tr.On
 }
 
 // due says who made a trigger that needs no GitHub call due, and how: its time came, or one of the task's Jira keys
-// is in its status (as the brief and update sessions last wrote it); "" when it isn't due.
-func (tr Trigger) due(t *Task, now time.Time) (actor, why string) {
+// is in its status (as the brief and update sessions last wrote it), or its event arrived; "" when it isn't due.
+func (tr *Trigger) due(t *Task, now time.Time) (actor, why string) {
+	if tr.Arrived != nil {
+		return "board", "event " + tr.Event + " arrived " + tr.Arrived.Local().Format("2006-01-02 15:04")
+	}
 	if tr.At != nil && !now.Before(*tr.At) {
 		return "board", "its time came, " + tr.At.Local().Format("2006-01-02 15:04")
 	}
@@ -850,14 +855,15 @@ func (b *Board) fireTriggers(gh bool) {
 				continue
 			}
 			if actor, why := tr.due(t, time.Now()); why != "" {
-				b.fire(t, tr, actor, why)
+				b.fire(t, &tr, actor, why)
 			} else if pages := taskPulls(t); gh && tr.On != "" && len(pages) > 0 {
 				checks = append(checks, check{t.ID, tr, pages})
 			}
 		}
 	}
 	b.mu.Unlock()
-	for _, c := range checks {
+	for i := range checks {
+		c := &checks[i]
 		reached := false
 		for _, page := range c.pages {
 			ok, err := onBranch(page, c.tr.On)
@@ -874,15 +880,15 @@ func (b *Board) fireTriggers(gh bool) {
 		b.mu.Lock()
 		// Re-checked: Eugene may have changed the triggers, or a session started, while GitHub answered.
 		if t := b.st.Tasks[c.id]; t != nil {
-			b.fire(t, c.tr, "github", "a pull request it links reached "+c.tr.On)
+			b.fire(t, &c.tr, "github", "a pull request it links reached "+c.tr.On)
 		}
 		b.mu.Unlock()
 	}
 }
 
 // fire starts tr's session on t, unless t no longer has tr or is busy with another session. The caller holds b.mu.
-func (b *Board) fire(t *Task, tr Trigger, actor, why string) {
-	i := slices.Index(t.Triggers, tr)
+func (b *Board) fire(t *Task, tr *Trigger, actor, why string) {
+	i := slices.Index(t.Triggers, *tr)
 	if i < 0 || b.busy(t) {
 		return
 	}

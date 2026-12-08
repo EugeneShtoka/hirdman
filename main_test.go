@@ -2601,3 +2601,36 @@ func TestMCP(t *testing.T) {
 		t.Errorf("bad field: %v", res)
 	}
 }
+
+func TestHandleEvent(t *testing.T) {
+	dir := t.TempDir()
+	b := &Board{path: filepath.Join(dir, "state.json"), logDir: dir, terminal: []string{"true"},
+		areas: []Area{{ID: "work", Dir: dir}}}
+	b.st.Tasks = map[string]*Task{
+		"aws":     {ID: "aws", Area: "work", Triggers: []Trigger{{Event: "aws-login", Do: "retry"}, {Event: "keyring-unlocked", Do: "no"}}},
+		"busy":    {ID: "busy", Area: "work", Triggers: []Trigger{{Event: "aws-login", Do: "later"}}, Job: &Job{Status: "running"}},
+		"dropped": {ID: "dropped", Area: "work", Status: "dropped", Triggers: []Trigger{{Event: "aws-login", Do: "no"}}},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/events/{name}", b.handleEvent)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/events/aws-login", nil))
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"triggers":2}` {
+		t.Fatalf("answer %d %s, want the two open tasks' triggers", w.Code, w.Body)
+	}
+	if aws := b.st.Tasks["aws"]; aws.Triggers[0].Fired == nil || aws.Triggers[1].Arrived != nil || aws.Job == nil || aws.Job.Action != "trigger" {
+		t.Errorf("aws = %+v, want only its aws-login trigger fired", aws)
+	}
+	if d := b.st.Tasks["dropped"].Triggers[0]; d.Arrived != nil {
+		t.Error("a dropped task's trigger took the event")
+	}
+	busy := b.st.Tasks["busy"]
+	if tr := busy.Triggers[0]; tr.Arrived == nil || tr.Fired != nil {
+		t.Fatalf("busy trigger = %+v, want arrived, not fired", tr)
+	}
+	busy.Job = nil // its session ended: the next check fires it
+	b.fireTriggers(false)
+	if busy.Triggers[0].Fired == nil || !strings.HasPrefix(busy.History[0].Text, "event aws-login arrived") {
+		t.Errorf("busy = %+v, want its trigger fired once free", busy)
+	}
+}

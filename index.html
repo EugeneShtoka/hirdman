@@ -886,12 +886,12 @@ async function setTags(tags) {
 }
 // Triggers go to the server whole, fired ones as the server gave them, so they don't fire again.
 const trigsOf = () => (state.tasks.find((x) => x.id === openId) || {}).triggers || [];
-// The trigger inputs, in the dialog and the new-task form: what fires it (a branch, a Jira status or a time) and what to do.
-const TRIG = { on: ["a linked PR reaches branch", "text", "development"], jiraStatus: ["a Jira key reaches status", "text", "QA - Staging"], at: ["the time comes", "datetime-local", ""] };
+// The trigger inputs, in the dialog and the new-task form: what fires it (a branch, a Jira status, a time or an event) and what to do.
+const TRIG = { on: ["a linked PR reaches branch", "text", "development"], jiraStatus: ["a Jira key reaches status", "text", "QA - Staging"], at: ["the time comes", "datetime-local", ""], event: ["an event arrives", "text", "aws-login"] };
 const trigField = (add) => `<div class="tagrow"><select id="f-trig-kind" aria-label="Fires when">${Object.entries(TRIG).map(([k, [l]]) => `<option value="${k}">${l}</option>`).join("")}</select>
   <input type="text" id="f-trig-on" maxlength="100" placeholder="development" aria-label="Branch" style="width:11rem">
   <input type="text" id="f-trig-do" maxlength="500" placeholder="e.g. tell Bar it's on dev" style="flex:1;min-width:10rem">${add}</div>`;
-const trigWhen = (x) => x.at ? `at ${dm(x.at)} ${hm(x.at)}` : x.jiraStatus ? `Jira reaches ${x.jiraStatus}` : `PR reaches ${x.on}`;
+const trigWhen = (x) => x.at ? `at ${dm(x.at)} ${hm(x.at)}` : x.jiraStatus ? `Jira reaches ${x.jiraStatus}` : x.event ? `event ${x.event}` : `PR reaches ${x.on}`;
 function trigKind() {
   const [l, type, ph] = TRIG[$("f-trig-kind").value], v = $("f-trig-on");
   v.type = type; v.placeholder = ph; v.value = ""; v.setAttribute("aria-label", l);

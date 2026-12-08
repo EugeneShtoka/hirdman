@@ -20,7 +20,7 @@ One Go binary, standard library plus a TOML parser; the whole page is `index.htm
     `update` session when the line needs one (`[decisions]`).
   - GitHub: reads notifications through `gh`, links pull requests to their tasks, and settles a task once its
     pull requests are merged.
-  - Triggers: a task can fire an action when a branch ships, a Jira status is reached or a time comes.
+  - Triggers: a task can fire an action when a branch ships, a Jira status is reached, a time comes or an event is posted (OliveTin's AWS login, a keyring unlock).
 
 ## Requirements
 
@@ -208,6 +208,7 @@ JSON over HTTP; a task update merges the fields it sends.
 | `POST /api/tasks/{id}/notes` | Add a history entry (`actor`, `kind`, `text`) |
 | `POST /api/tasks/{id}/files` | Attach files (multipart `file`) for the next session |
 | `POST /api/tasks/{id}/act` | Start a session for an action |
+| `POST /api/events/{name}` | Fire the triggers waiting for event `name` (e.g. `aws-login`) |
 | `PUT /api/brief`, `POST /api/brief/run` | Write the brief, run it now |
 | `GET`/`PUT /api/settings` | Read or save settings |
 
