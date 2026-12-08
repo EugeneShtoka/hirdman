@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
 <style>
-/* Layout: header (headline, filter, settings + progress), then two tabs: Tickets (new task, four status lanes) and History (one Monday–Sunday week at a time, from the week files). A task opens in a dialog with its story, history and actions; ⚙ opens the settings in it. */
+/* Layout: header (headline, filter, settings + progress), then four tabs: Focus (what needs Eugene, one item at a time), Tickets (new task, four status lanes), Meetings (the tasks' calendar events, with their briefs and notes) and History (one Monday–Sunday week at a time, from the week files). A task opens in a dialog with its story, history and actions; ⚙ opens the settings in it. */
 :root {
   --bg: #f3f5f8; --surface: #ffffff; --ink: #172033; --muted: #5b6577; --line: #dde2ea;
   --accent: #2f5bd3; --accent-soft: #e6ecfb;
@@ -43,7 +43,7 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 0.875rem/1.5 v
   padding-left: max(clamp(1rem, 2vw, 2rem), env(safe-area-inset-left, 0rem)); padding-right: max(clamp(1rem, 2vw, 2rem), env(safe-area-inset-right, 0rem));
   display: grid; gap: 1.25rem; }
 .tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid var(--line); }
-.tab { all: unset; cursor: pointer; font: 600 0.875rem var(--body); color: var(--muted); padding: 0.5rem 0.875rem; border-bottom: 0.125rem solid transparent; margin-bottom: -1px; }
+.tab { all: unset; cursor: pointer; white-space: nowrap; font: 600 0.875rem var(--body); color: var(--muted); padding: 0.5rem 0.875rem; border-bottom: 0.125rem solid transparent; margin-bottom: -1px; }
 .tab:hover { color: var(--ink); }
 .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
 .tab:focus-visible { outline: 0.125rem solid var(--accent); outline-offset: -0.125rem; }
@@ -138,8 +138,8 @@ a:hover { text-decoration: underline; }
 code.ref { font: 500 0.75rem var(--mono); }
 code { font: 0.9em var(--mono); }
 
-section.log { background: var(--surface); border: 1px solid var(--line); border-radius: 0.625rem; padding: 0.875rem 1rem; display: grid; gap: 0.5rem; }
-section.log h2, dialog h3 { font: 700 1rem var(--display); margin: 0; }
+section.log, #focus { background: var(--surface); border: 1px solid var(--line); border-radius: 0.625rem; padding: 0.875rem 1rem; display: grid; gap: 0.5rem; }
+section.log h2, #focus h2, dialog h3 { font: 700 1rem var(--display); margin: 0; }
 ol.tl { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
 ol.tl li { display: grid; grid-template-columns: 3.25rem minmax(0, 1fr); gap: 0.625rem; }
 ol.tl time { font: 0.75rem var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 1px; }
@@ -228,18 +228,27 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
     </div>
   </header>
   <div class="tabs" role="tablist">
+    <button class="tab" role="tab" id="tab-focus" aria-controls="focus">Focus <span class="count" id="n-focus"></span></button>
     <button class="tab" role="tab" id="tab-tickets" aria-controls="lanes">Tickets <span class="count" id="n-tickets"></span></button>
     <button class="tab" role="tab" id="tab-digest" aria-controls="digest">Digest <span class="count" id="n-digest"></span></button>
+    <button class="tab" role="tab" id="tab-meetings" aria-controls="meetings">Meetings <span class="count" id="n-meetings"></span></button>
     <button class="tab" role="tab" id="tab-history" aria-controls="log">History <span class="count" id="n-history"></span></button>
   </div>
   <div class="toolbar" id="toolbar">
     <button class="btn" id="new-task">+ New task</button>
   </div>
+  <section id="focus" role="tabpanel" aria-labelledby="tab-focus">
+    <div class="toolbar"><b id="fo-pos"></b><span class="hint" id="fo-keys"></span></div>
+    <div id="fo-item" style="display:grid;gap:0.5rem"></div>
+    <form class="ask" id="fo-ask" hidden></form>
+    <div class="btns" id="fo-btns"></div>
+  </section>
   <div class="lanes" id="lanes" role="tabpanel" aria-labelledby="tab-tickets"></div>
   <section class="log" id="digest" role="tabpanel" aria-labelledby="tab-digest">
     <div class="weeknav"><label for="dg-since">Since</label><input type="date" id="dg-since"><b id="dg-label"></b><button class="btn" id="dg-seen">Mark seen</button></div>
     <ol class="tl" id="dg-list"></ol>
   </section>
+  <section class="log" id="meetings" role="tabpanel" aria-labelledby="tab-meetings"><ol class="tl" id="mt-list"></ol></section>
   <section class="log" id="log" role="tabpanel" aria-labelledby="tab-history">
     <div class="weeknav"><button class="btn" id="wk-prev">‹ Earlier week</button><b id="wk-label"></b><button class="btn" id="wk-next">Later week ›</button></div>
     <ol class="tl" id="activity"></ol>
@@ -341,6 +350,16 @@ const visible = (t) => found(t) && Object.entries(hide).every(([dim, off]) => {
   const v = valsOf(t, dim);
   return v.length ? v.some((x) => !off.includes(x)) : !off.includes("");
 });
+// Focus is one queue of what needs Eugene, strongest first: a session blocked on his answer, then an owed reply (group
+// waiting_on_you, unless it waits on someone else); then urgency, importance and the oldest since. The filter applies.
+const needsYou = (t) => !closed(t) && (t.job?.question || t.group === "waiting_on_you" && t.status !== "waiting");
+const rank = (v) => ({ high: 0, low: 2 })[v] ?? 1;
+const queue = () => state.tasks.filter((t) => visible(t) && needsYou(t)).sort((a, b) => !!b.job?.question - !!a.job?.question
+  || rank(a.urgency) - rank(b.urgency) || rank(a.importance) - rank(b.importance) || (a.since || "~").localeCompare(b.since || "~"));
+// Focus keys are defaults Eugene can rebind in Settings, kept per browser; options is one key per answer option, in order.
+const FOCUS_KEYS = [["next", "Next", "j"], ["prev", "Previous", "k"], ["accept", "Answer or reply", "a"], ["open", "Open the task", "o"], ["options", "Pick option 1, 2, … (one key each)", "123456789"]];
+const focusKeys = Object.fromEntries(FOCUS_KEYS.map(([k, , d]) => [k, d]));
+try { Object.assign(focusKeys, JSON.parse(localStorage.getItem("focusKeys"))); } catch {}
 const carried = (t) => t.since ? Math.round((new Date(today) - new Date(t.since)) / 864e5) : 0;
 
 // The board's cards are buttons, so their text stays plain; the open task's links work (link).
@@ -416,7 +435,61 @@ function render() {
   put($("brun"), runs.map((x) => `${esc(x.l)} ${dm(x.at)} ${hm(x.at)}${x.status === "running" ? " running…" : x.status === "failed" ? " failed" : ""}`).join("<br>"));
   $("run-brief").textContent = hide.area.length ? `Brief ${shown.length === 1 ? shown[0][1] : shown.length + " projects"} now` : "Run brief now";
   $("run-brief").disabled = !shown.length;
+  renderFocus();
+  renderMeetings();
   if (openId) renderDialog(false);
+}
+
+// Meetings: the shown tasks with a calendar event, upcoming soonest first, then past ones newest first, each with its
+// join link, the brief written before it and the notes after.
+function renderMeetings() {
+  const now = new Date(), ms = state.tasks.filter((t) => t.meeting && visible(t)), over = (t) => new Date(t.meeting.end || t.meeting.start) < now;
+  const next = ms.filter((t) => !over(t)).sort((a, b) => a.meeting.start.localeCompare(b.meeting.start));
+  const past = ms.filter(over).sort((a, b) => b.meeting.start.localeCompare(a.meeting.start));
+  $("n-meetings").textContent = next.length || "";
+  let day = "";
+  const row = (t) => {
+    const m = t.meeting, d = ymd(new Date(m.start)), head = d === day ? "" : `<li class="day">${d === today ? "Today" : new Date(m.start).toLocaleDateString("en-GB", { weekday: "long" })} ${dm(d)}</li>`;
+    day = d;
+    const part = (label, text) => text ? `<br><span class="who">${label}</span><br><span class="txt">${linkify(text, t.area)}</span>` : "";
+    return head + `<li><time title="${esc(m.start)}">${hm(m.start)}${m.end ? "–" + hm(m.end) : ""}</time><span><button type="button" class="link" data-id="${esc(t.id)}">${esc(t.title)}</button>${t.area !== "work" ? ` <span class="pill">${esc(areaName(t.area))}</span>` : ""}${m.url ? ` · <a href="${esc(m.url)}" target="_blank" rel="noopener">Join</a>` : ""}${part("Brief", m.brief)}${part("Notes", m.notes)}</span></li>`;
+  };
+  const list = (rows, label) => { day = ""; return rows.length ? `<li class="day">${label}</li>` + rows.map(row).join("") : ""; };
+  put($("mt-list"), list(next, "Upcoming") + list(past, "Past") || `<li><time>—</time><span class="hint">No meetings. The sweep adds them from each project's calendars.</span></li>`);
+}
+
+// Focus shows one item, kept by id so an update doesn't move it; once it leaves the queue (answered, dropped) the next takes its place.
+let focusId = null, focusAt = 0;
+function renderFocus() {
+  const q = queue(), i = q.findIndex((t) => t.id === focusId);
+  focusAt = Math.max(0, Math.min(i < 0 ? focusAt : i, q.length - 1));
+  const t = q[focusAt], ask = t?.job?.question, k = focusKeys;
+  // A new item gets a fresh answer form, even when its question reads the same.
+  if (t?.id !== focusId) $("fo-ask")._html = null;
+  focusId = t?.id ?? null;
+  $("n-focus").textContent = q.length || "";
+  put($("fo-pos"), t ? `${focusAt + 1} of ${q.length}` : "Nothing needs you");
+  put($("fo-keys"), t ? esc(`${k.next} next · ${k.prev} previous · ${ask ? `${[...k.options].slice(0, 3).join(" ")}… pick an option · ${k.accept} answer` : `${k.accept} reply`} · ${k.open} open`) : "");
+  // What's already known: the latest prep note, else the story.
+  const prep = (t?.history || []).findLast((e) => e.kind === "prep");
+  put($("fo-item"), t ? `<h2>${esc(t.title)}</h2><div class="meta">${pills(t, true)}${t.since ? `<span>since ${dm(t.since)}</span>` : ""}</div>
+    ${t.next ? `<div class="next"><strong>Next from you:</strong> ${linkify(t.next, t.area)}</div>` : ""}
+    ${prep ? `<span class="hint">Prep note, ${dm(prep.at)}</span>` : ""}<div class="story">${linkify(prep ? prep.text : t.summary, t.area)}</div>` : "");
+  $("fo-ask").hidden = !ask;
+  put($("fo-ask"), ask ? askForm(ask) : "");
+  put($("fo-btns"), t ? `${!ask && t.who ? `<button class="btn primary" data-fo="reply" ${running(t) ? "disabled" : ""}>Reply to ${esc(t.who)}</button>` : ""}
+    <button class="btn" data-fo="open">Open task</button><button class="btn" data-fo="next">Skip</button><button class="btn danger" data-fo="drop">Drop</button>` : "");
+}
+async function focusDo(what) {
+  const t = state.tasks.find((x) => x.id === focusId);
+  if (!t) return;
+  if (what === "next" || what === "prev") { focusAt += what === "next" ? 1 : -1; focusId = null; return renderFocus(); }
+  if (what === "open") { openId = t.id; renderDialog(true); return $("dlg").showModal(); }
+  if (what === "accept") return t.job?.question ? $("fo-ask").requestSubmit() : t.who && !running(t) && focusDo("reply");
+  // reply or drop, as the task dialog sends them
+  const r = await fetch(`api/tasks/${encodeURIComponent(t.id)}/act`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: what }) }).catch(() => null);
+  if (!r || !r.ok) { $("note").hidden = false; $("note").textContent = (r && (await r.json().catch(() => ({}))).error) || `Couldn't ${what} “${t.title}”.`; return; }
+  apply(r);
 }
 
 // The dialog's inputs are built once when it opens; data updates patch only the live parts around them, so typing is never interrupted.
@@ -515,22 +588,23 @@ const askForm = (q) => `<h3>The agent asks</h3>${q.questions.map((x, i) => `<fie
   <input type="text" name="q${i}-own" placeholder="Or say it in your words" aria-label="Your own answer to: ${esc(x.question)}"></fieldset>`).join("")}
   <div class="btns"><button class="btn primary" type="submit">Answer</button><button class="btn" type="button" id="ask-term">Answer in the terminal</button></div>`;
 // Several picks join with ", " and own words, as the agent's own prompt sends them; own words replace a single pick.
-function answer(e) {
+function answer(e, id = openId) {
   e.preventDefault();
-  const f = $("d-ask"), answers = {};
-  for (const [i, x] of state.tasks.find((t) => t.id === openId).job.question.questions.entries()) {
+  const f = e.target, answers = {}, err = $("dlg").open ? $("f-err") : $("note");
+  for (const [i, x] of state.tasks.find((t) => t.id === id).job.question.questions.entries()) {
     const picked = [...f.querySelectorAll(`[name="q${i}"]:checked`)].map((c) => c.value), own = f.elements[`q${i}-own`].value.trim();
     const a = x.multiSelect ? [...picked, own].filter(Boolean).join(", ") : own || picked[0];
-    if (!a) { $("f-err").hidden = false; $("f-err").textContent = "Answer every question."; return; }
+    if (!a) { err.hidden = false; err.textContent = "Answer every question."; return; }
     answers[x.question] = a;
   }
-  sendAnswer(answers);
+  sendAnswer(answers, id);
 }
 // No answers hand the question back to the session's terminal.
-async function sendAnswer(answers) {
-  $("f-err").hidden = true;
-  const r = await fetch(`api/tasks/${encodeURIComponent(openId)}/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ answers }) }).catch(() => null);
-  if (!r || !r.ok) { $("f-err").hidden = false; $("f-err").textContent = (r && (await r.json().catch(() => ({}))).error) || "Couldn't send the answer."; return; }
+async function sendAnswer(answers, id = openId) {
+  const err = $("dlg").open ? $("f-err") : $("note");
+  err.hidden = true;
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ answers }) }).catch(() => null);
+  if (!r || !r.ok) { err.hidden = false; err.textContent = (r && (await r.json().catch(() => ({}))).error) || "Couldn't send the answer."; return; }
   apply(r);
 }
 
@@ -593,6 +667,8 @@ async function refresh() {
     if (!r.ok) throw new Error(r.status);
     state = await r.json(); today = ymd(new Date());
     $("note").hidden = true; render();
+    // With no tab in the link, the board opens on Focus when its queue has items, else on Tickets: once, on the first read.
+    if (pickTab) { pickTab = false; showTab(queue().length ? "focus" : "tickets"); }
     if (!$("log").hidden) loadLog();
     if (!$("digest").hidden) renderDigest();
   } catch (e) { $("note").hidden = false; $("note").textContent = "Can't reach the board server; what's shown may be out of date."; }
@@ -779,6 +855,12 @@ $("dlg").addEventListener("close", () => { openId = null; });
 $("dlg").addEventListener("change", async (e) => {
   if (e.target.id === "f-files") { pend.push(...e.target.files); e.target.value = ""; return showFiles(); }
   if (e.target.id === "theme") return setTheme(e.target.value);
+  if (e.target.dataset.focusKey) {
+    const k = e.target.dataset.focusKey;
+    focusKeys[k] = e.target.value.trim() || FOCUS_KEYS.find(([x]) => x === k)[2];
+    try { localStorage.setItem("focusKeys", JSON.stringify(focusKeys)); } catch {}
+    return renderFocus();
+  }
   if (e.target.id === "f-trig-kind") return trigKind();
   const field = { "f-area": "area", "f-urgency": "urgency", "f-importance": "importance" }[e.target.id];
   if (!field || !openId) return;
@@ -835,7 +917,8 @@ const SETTINGS = [
     ["HIRDMAN_SESSION_IN", "A wezterm session opens in", "", [["", "A new tab"], ["window", "Its own window"]]],
     ["HIRDMAN_CLEAN_MERGED", "Clean up merged work", "A merged pull request's worktree is removed, and a task done with one closes its session.", "check"],
     ["HIRDMAN_JIRA_UPDATES", "Move Jira with the work", "A session acting on a task moves its Jira keys: In Progress when it starts, QA - Staging once on staging.", "check"]]],
-  ["Archive", [["HIRDMAN_CLOSED_DIR", "Closed tasks folder", "Every done or dropped task is kept there as <id>.md, readable outside the board; ~/ allowed, empty is off."]]],
+  ["Archive", [["HIRDMAN_CLOSED_PATH", "Closed task file", "Where each done or dropped task is kept, readable outside the board, e.g. ~/notes/hirdman/{area}/{year}-{month}/{id}.md; also {title}, {status}, {urgency}, {importance}, {source}, {who}, {date}, {day}, {week}. Empty is off."],
+    ["HIRDMAN_CLOSED_TEMPLATE", "Closed task template", "A Go text/template file the file is written with; empty is the built-in Markdown."]]],
   ["Links", [["HIRDMAN_ISSUE_URL", "Issue link base", "For projects without their own; an issue key is appended, e.g. https://you.atlassian.net/browse/."],
     ["HIRDMAN_PR_URL", "Pull request link base", "For projects without their own; a #number is appended."]]],
   ["Server", [["HIRDMAN_URL", "Board URL", "How the agent reaches the board; empty is http://localhost and the address."],
@@ -897,6 +980,8 @@ async function renderSettings() {
     <h3>Appearance</h3>
     <label for="theme">Theme (this browser)<select id="theme">${[["", "System"], ["light", "Light"], ["dark", "Dark"], ["cobalt", "Cobalt"]]
       .map(([v, l]) => `<option value="${v}" ${v === (document.documentElement.dataset.theme || "") ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <h3>Focus keys (this browser)</h3>
+    ${FOCUS_KEYS.map(([k, label]) => `<label for="fk-${k}">${label}<input type="text" id="fk-${k}" data-focus-key="${k}" value="${esc(focusKeys[k])}" spellcheck="false"></label>`).join("")}
     ${r && r.ok ? `<form id="settings-form" style="display:grid;gap:0.875rem">
       ${SETTINGS.map(([cat, fields]) => `<h3>${cat}</h3>${fields.map(field).join("")}`).join("")}
       <div class="btns"><button class="btn primary" type="submit">Save and restart the board</button></div>
@@ -929,11 +1014,11 @@ async function saveSettings(e) {
   else $("s-err").textContent = (r && (await r.json().catch(() => ({}))).error) || "Couldn't save the settings.";
 }
 $("settings").addEventListener("click", async () => { await renderSettings(); $("dlg").showModal(); });
-// The open tab lives in the URL hash, so a reload or a bookmark keeps it.
-function showTab() {
-  const tab = { "#history": "history", "#digest": "digest" }[location.hash] || "tickets";
-  for (const [k, panel] of [["tickets", "lanes"], ["digest", "digest"], ["history", "log"]]) { $("tab-" + k).setAttribute("aria-selected", tab === k); $(panel).hidden = tab !== k; }
-  $("toolbar").hidden = tab !== "tickets";
+// A tab picked by hand lives in the URL hash, so a reload or a bookmark keeps it; Tickets has none. "" shows no tab yet.
+const hashTab = () => ({ "#focus": "focus", "#digest": "digest", "#meetings": "meetings", "#history": "history" })[location.hash] || "tickets";
+function showTab(tab = hashTab()) {
+  for (const k of ["focus", "tickets", "digest", "meetings", "history"]) $("tab-" + k).setAttribute("aria-selected", tab === k);
+  $("focus").hidden = tab !== "focus"; $("digest").hidden = tab !== "digest"; $("meetings").hidden = tab !== "meetings"; $("lanes").hidden = $("toolbar").hidden = tab !== "tickets"; $("log").hidden = tab !== "history";
   if (tab === "history") loadLog();
   if (tab === "digest") renderDigest();
 }
@@ -992,10 +1077,33 @@ async function loadLog() {
 }
 $("wk-prev").addEventListener("click", () => { week = addDays(week, -7); loadLog(); });
 $("wk-next").addEventListener("click", () => { week = addDays(week, 7); loadLog(); });
+$("tab-focus").addEventListener("click", () => { history.replaceState(null, "", "#focus"); showTab(); });
+$("focus").addEventListener("submit", (e) => answer(e, focusId));
+$("focus").addEventListener("click", (e) => {
+  if (e.target.id === "ask-term") return sendAnswer({}, focusId);
+  const b = e.target.closest("[data-fo]");
+  if (b && !b.disabled) focusDo(b.dataset.fo);
+});
+// Focus's keys work while it shows, outside text fields and the dialog.
+document.addEventListener("keydown", (e) => {
+  if ($("focus").hidden || $("dlg").open || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input[type=text], input[type=search], textarea, select, [contenteditable]")) return;
+  const what = FOCUS_KEYS.find(([k]) => k !== "options" && focusKeys[k] === e.key)?.[0], n = [...focusKeys.options].indexOf(e.key);
+  // An option key picks that option of the first question.
+  const opt = n >= 0 && $("fo-ask").querySelector("fieldset")?.querySelectorAll("input:not([type=text])")[n];
+  if (!what && !opt) return;
+  e.preventDefault();
+  if (what) focusDo(what); else opt.click();
+});
 $("tab-tickets").addEventListener("click", () => { history.replaceState(null, "", location.pathname + location.search); showTab(); });
 $("tab-history").addEventListener("click", () => { history.replaceState(null, "", "#history"); showTab(); });
 $("tab-digest").addEventListener("click", () => { history.replaceState(null, "", "#digest"); showTab(); });
-showTab();
+$("tab-meetings").addEventListener("click", () => { history.replaceState(null, "", "#meetings"); showTab(); });
+$("meetings").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-id]"); if (!b) return;
+  openId = b.dataset.id; renderDialog(true); $("dlg").showModal();
+});
+let pickTab = !location.hash;
+showTab(pickTab ? "" : undefined);
 refresh();
 // A background tab's timers are throttled, so coming back to it reads the board at once.
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

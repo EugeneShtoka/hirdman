@@ -4,13 +4,14 @@
 //
 // Config: HIRDMAN_CONFIG (~/.config/hirdman/config.toml), see Config: the MCP servers, [mcp.<name>] with "command" and
 // "args" or "url", see MCPServer; the board's areas, [[areas]] with "id", "name", "dir", "roadmap", "mcp", "briefEvery", "pull",
-// "issueUrl", "prUrl", [areas.use], [[areas.runs]] and [[areas.feeds]], the board's areas and the folders their sessions
+// "issueUrl", "prUrl", "calendars", [areas.use], [[areas.runs]] and [[areas.feeds]], the board's areas and the folders their sessions
 // run in; roadmap: the files the roadmap run reads, see defaultRoadmap; mcp: the [mcp] servers its agents get, and only
 // those, unset is the folder's own; briefEvery: how often the area is briefed, a Go duration, default briefEvery, unset or
 // 0 only by the board's button, see scheduleBrief; pull: how many open tasks the area keeps, the roadmap run adding new
 // ones only up to it, default pull, unset no limit, see duePulls; issueUrl / prUrl: the area's link bases, default issueUrl / prUrl; prUrl
 // first defaults to its folder's GitHub origin; use: the agents its jobs run on, over the board's [use]; runs: what its
-// brief is, see Run; feeds: the MCP tools whose messages are its issue updates, see Feed. [agents.<name>] and [use]: the
+// brief is, see Run; feeds: the MCP tools whose messages are its issue updates, see Feed; calendars: the Google calendars
+// the sweep reads its meetings from, see Calendar. [agents.<name>] and [use]: the
 // agents and which one each job runs on, see Agent and Use. [hosts.<name>]: terminal multiplexers sessions can run in,
 // see Host. [decisions]: the tiers each question the board decides on its own goes through, see Chain and decide. And the board's settings, each of which its env var, set, wins
 // over: briefEvery (HIRDMAN_BRIEF_EVERY), pull (HIRDMAN_PULL), jiraPoll (HIRDMAN_JIRA_POLL: how often feeds are read), githubPoll
@@ -24,8 +25,9 @@
 // without their own), cleanMerged (HIRDMAN_CLEAN_MERGED: "1": a task moving to done with a merged pull request closes its
 // session and removes the pull request's worktree, see cleanMerged; a pull request merging removes its worktree even
 // while its task stays open, see pruneMerged), jiraUpdates (HIRDMAN_JIRA_UPDATES: "1": a session
-// working on a task moves its Jira keys as the work goes, see jiraRule), closedDir (HIRDMAN_CLOSED_DIR: a folder, ~/ allowed,
-// that keeps a Markdown copy of every done or dropped task, <id>.md, see writeClosed; unset is none).
+// working on a task moves its Jira keys as the work goes, see jiraRule), closedPath (HIRDMAN_CLOSED_PATH: where each done or dropped
+// task is copied as a file readable outside the board, ~/ allowed, with placeholders, see closedPath; unset is none),
+// closedTemplate (HIRDMAN_CLOSED_TEMPLATE: a text/template file a copy is rendered with, unset is closedFormat; see writeClosed).
 // Env only: HIRDMAN_ADDR (:8787), HIRDMAN_STATE (~/.local/state/hirdman/state.db: a bbolt database, see save; a new one
 // imports the state.json beside it once).
 // The page's settings form edits config.toml, see handleSaveSettings.
@@ -64,6 +66,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/template"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -126,10 +129,21 @@ type Task struct {
 	Messages   []map[string]string `json:"messages,omitempty"`   // the story's messages: {label, room, event, url}, opened at url, else in kith
 	Files      []string            `json:"files,omitempty"`      // Eugene's attachments: absolute paths under files/<id> next to the state file
 	Triggers   []Trigger           `json:"triggers,omitempty"`   // what Eugene wants done once something happens, see fireTriggers
+	Meeting    *Meeting            `json:"meeting,omitempty"`    // the calendar event it prepares for, on the Meetings tab
 	DoneAt     *time.Time          `json:"doneAt,omitempty"`
 	UpdatedAt  time.Time           `json:"updatedAt"`
 	History    []Entry             `json:"history"`
 	Job        *Job                `json:"job,omitempty"`
+}
+
+// Meeting is a calendar event, as the sweep writes it: when, the link to join, the brief written before it and the
+// notes (summary, decisions) after. Its fields merge one by one, so writing the brief keeps the rest.
+type Meeting struct {
+	Start time.Time  `json:"start"`
+	End   *time.Time `json:"end,omitempty"`
+	URL   string     `json:"url,omitempty"`
+	Brief string     `json:"brief,omitempty"`
+	Notes string     `json:"notes,omitempty"`
 }
 
 // Trigger is a session Eugene sets up ahead: once a pull request the task links reaches branch On, one of the
@@ -166,10 +180,11 @@ type Board struct {
 	path     string
 	logDir   string
 	st       State
-	db       *bolt.DB          // the state at path, opened by store
-	saved    map[string][]byte // task id -> the JSON last saved, so save writes only the tasks that changed
-	rest     []byte            // the rest of the state as last saved
-	closed   string            // HIRDMAN_CLOSED_DIR: where closed tasks are copied as Markdown, see writeClosed; empty is off
+	db       *bolt.DB           // the state at path, opened by store
+	saved    map[string][]byte  // task id -> the JSON last saved, so save writes only the tasks that changed
+	rest     []byte             // the rest of the state as last saved
+	closed   string             // HIRDMAN_CLOSED_PATH: where a closed task is copied, see closedPath; empty is off
+	copyTmpl *template.Template // HIRDMAN_CLOSED_TEMPLATE's, or closedFormat: what a copy says
 	home     string
 	terminal []string // HIRDMAN_TERMINAL: a [hosts] name, or a command line; empty is the wezterm mux
 	window   bool     // wezterm: a session gets its own window, not a tab
@@ -213,8 +228,16 @@ type Area struct {
 	IssueURL   string        `json:"issueUrl,omitempty" toml:"issueUrl,omitempty"`
 	PRURL      string        `json:"prUrl,omitempty" toml:"prUrl,omitempty"`
 	Use        Use           `json:"use,omitzero" toml:"use,omitempty"`
+	Calendars  []Calendar    `json:"calendars,omitempty" toml:"calendars,omitempty"`
 	every      time.Duration // BriefEvery, parsed; 0 is never on schedule
 	pull       *int          // Pull, parsed; nil is no limit
+}
+
+// Calendar is one Google calendar an area's meetings come from: the account it's on and its name there, e.g.
+// {account = "e.shtoka@gmail.com", name = "Professional"}; the board only passes it on to the sweep.
+type Calendar struct {
+	Account string `json:"account" toml:"account"`
+	Name    string `json:"name" toml:"name"`
 }
 
 // Run is one agent run of an area's brief: Prompt, run in the area's folder, or the built-in "roadmap" run, which keeps a
@@ -838,8 +861,8 @@ func (b *Board) load() error {
 			t.Group = ""
 		}
 		defaultLevels(t)
-		if _, err := os.Stat(filepath.Join(b.closed, t.ID+".md")); b.closed != "" && os.IsNotExist(err) {
-			b.writeClosed(t) // a task closed before HIRDMAN_CLOSED_DIR was set, or whose copy was removed
+		if _, err := os.Stat(closedPath(b.closed, t)); b.closed != "" && isClosed(t) && os.IsNotExist(err) {
+			b.writeClosed(nil, t) // a task closed before HIRDMAN_CLOSED_PATH was set or changed, or whose copy was removed
 		}
 	}
 	if legacy != "" {
@@ -967,68 +990,147 @@ func (b *Board) save() error {
 	}
 	b.rest = restData
 	for id, data := range changed {
+		b.writeClosed(taskOf(b.saved[id]), b.st.Tasks[id])
 		b.saved[id] = data
-		b.writeClosed(b.st.Tasks[id])
 	}
 	for _, id := range gone {
+		b.writeClosed(taskOf(b.saved[id]), nil)
 		delete(b.saved, id)
-		b.writeClosed(&Task{ID: id})
 	}
 	return nil
 }
 
-// writeClosed keeps <HIRDMAN_CLOSED_DIR>/<id>.md, a Markdown copy of t readable outside the board, while t is done or dropped,
-// and removes it otherwise. It is only a copy, so a failure is logged, not returned.
-func (b *Board) writeClosed(t *Task) {
-	if b.closed == "" || !filepath.IsLocal(t.ID) {
+// taskOf is the task a save wrote as data; nil for none.
+func taskOf(data []byte) *Task {
+	t := &Task{}
+	if data == nil || json.Unmarshal(data, t) != nil {
+		return nil
+	}
+	return t
+}
+
+func isClosed(t *Task) bool { return t != nil && (t.Status == "done" || t.Status == "dropped") }
+
+// writeClosed keeps the copy of a closed task readable outside the board: t's at closedPath while t is done or
+// dropped, the one was (t as last saved, nil for none) had removed when its path changed or t is open or gone (nil).
+// It is only a copy, so a failure is logged, not returned.
+func (b *Board) writeClosed(was, t *Task) {
+	if b.closed == "" {
 		return
 	}
-	path := filepath.Join(b.closed, t.ID+".md")
-	var err error
-	if t.Status == "done" || t.Status == "dropped" {
-		if err = os.MkdirAll(b.closed, 0o700); err == nil {
-			err = os.WriteFile(path, closedMarkdown(t), 0o600)
+	path := ""
+	if isClosed(t) {
+		path = closedPath(b.closed, t)
+	}
+	if old := closedPath(b.closed, was); isClosed(was) && old != path {
+		if err := os.Remove(old); err != nil && !os.IsNotExist(err) {
+			log.Printf("writeClosed: %v", err)
 		}
-	} else if err = os.Remove(path); os.IsNotExist(err) {
-		err = nil
+	}
+	if path == "" {
+		return
+	}
+	var out bytes.Buffer
+	err := b.copyTmpl.Execute(&out, t)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(path), 0o700)
+	}
+	if err == nil {
+		err = os.WriteFile(path, out.Bytes(), 0o600)
 	}
 	if err != nil {
-		log.Printf("writeClosed: %v", err)
+		log.Printf("writeClosed %s: %v", t.ID, err)
 	}
 }
 
-// closedMarkdown is t as a Markdown page: its title, fields, story and history.
-func closedMarkdown(t *Task) []byte {
-	var s strings.Builder
-	fmt.Fprintf(&s, "# %s\n\n", cmp.Or(t.Title, t.ID))
-	field := func(name, value string) {
-		if value != "" {
-			fmt.Fprintf(&s, "- **%s:** %s\n", name, value)
-		}
+// closedPath is pattern with t's values in its placeholders: {id}, {title}, {area}, {status}, {urgency}, {importance},
+// {source} (brief when empty), {who}, and when t closed (else last changed): {date} (YYYY-MM-DD), {year}, {month},
+// {day}, {week} (its Monday, as the logs name weeks). A value can't add or climb a folder: / and \ become -.
+func closedPath(pattern string, t *Task) string {
+	if t == nil {
+		return ""
 	}
-	field("id", t.ID)
-	field("status", t.Status)
+	at := t.UpdatedAt
 	if t.DoneAt != nil {
-		field("closed", t.DoneAt.Format(time.DateOnly))
+		at = *t.DoneAt
 	}
-	field("area", t.Area)
-	field("since", t.Since)
-	field("who", t.Who)
-	field("jira", strings.Join(t.Jira, ", "))
-	field("tags", strings.Join(t.Tags, ", "))
-	for _, l := range t.Links {
-		field("link", "["+cmp.Or(l["label"], l["url"])+"]("+l["url"]+")")
+	safe := func(v string) string {
+		v = strings.NewReplacer("/", "-", "\\", "-", "\x00", "").Replace(strings.TrimSpace(v))
+		if strings.Trim(v, ".") == "" && v != "" {
+			return "-"
+		}
+		return v
 	}
-	if t.Summary != "" {
-		s.WriteString("\n" + t.Summary + "\n")
+	title := []rune(cmp.Or(t.Title, t.ID))
+	title = title[:min(len(title), 80)] // a file name's 255 bytes
+	vars := map[string]string{"id": t.ID, "title": string(title), "area": t.Area, "status": t.Status, "urgency": t.Urgency,
+		"importance": t.Importance, "source": cmp.Or(t.Source, "brief"), "who": t.Who, "date": at.Format(time.DateOnly),
+		"year": at.Format("2006"), "month": at.Format("01"), "day": at.Format("02"), "week": weekOf(at)}
+	pairs := make([]string, 0, 2*len(vars))
+	for k, v := range vars {
+		pairs = append(pairs, "{"+k+"}", safe(v))
 	}
-	if len(t.History) > 0 {
-		s.WriteString("\n## History\n")
+	return expand([]string{pattern}, pairs...)[0]
+}
+
+// closedFormat is what a closed task's copy says unless HIRDMAN_CLOSED_TEMPLATE names another: Markdown, its title,
+// fields, story and history. A template gets the Task, its JSON names as Go's (.Title, .DoneAt, .History...), and join.
+const closedFormat = `# {{or .Title .ID}}
+
+- **id:** {{.ID}}
+- **status:** {{.Status}}
+{{with .DoneAt}}- **closed:** {{.Format "2006-01-02"}}
+{{end}}{{with .Area}}- **area:** {{.}}
+{{end}}{{with .Since}}- **since:** {{.}}
+{{end}}{{with .Who}}- **who:** {{.}}
+{{end}}{{with .Jira}}- **jira:** {{join . ", "}}
+{{end}}{{with .Tags}}- **tags:** {{join . ", "}}
+{{end}}{{range .Links}}- **link:** [{{or .label .url}}]({{.url}})
+{{end}}{{with .Summary}}
+{{.}}
+{{end}}{{with .History}}
+## History
+{{range .}}
+### {{.At.Format "2006-01-02 15:04"}} · {{.Actor}} · {{.Kind}}
+
+{{.Text}}
+{{end}}{{end}}`
+
+// copyTemplate is the template file at path (~/ allowed) a closed task's copy is rendered with; closedFormat when "".
+func copyTemplate(path, home string) (*template.Template, error) {
+	text := closedFormat
+	if path != "" {
+		data, err := os.ReadFile(tilde(path, home)) //nolint:gosec // Eugene's own setting
+		if err != nil {
+			return nil, fmt.Errorf("copyTemplate: %w", err)
+		}
+		text = string(data)
 	}
-	for _, e := range t.History {
-		fmt.Fprintf(&s, "\n### %s · %s · %s\n\n%s\n", e.At.Format("2006-01-02 15:04"), e.Actor, e.Kind, e.Text)
+	//nolint:gosec // Eugene's own template, writing his own tasks to his own files
+	t, err := template.New("closed").Funcs(template.FuncMap{"join": strings.Join}).Option("missingkey=zero").Parse(text)
+	if err != nil {
+		return nil, fmt.Errorf("copyTemplate: %w", err)
 	}
-	return []byte(s.String())
+	return t, nil
+}
+
+// checkClosed checks c's closedPath, an absolute path with closedPath's placeholders only, and closedTemplate.
+func checkClosed(c *Config, home string) error {
+	if p := tilde(closedPath(c.ClosedPath, &Task{}), home); c.ClosedPath != "" && (!filepath.IsAbs(p) || strings.ContainsAny(p, "{}")) {
+		return fmt.Errorf("closedPath: %q, want an absolute path (~/ allowed) whose placeholders are closedPath's", c.ClosedPath)
+	}
+	if _, err := copyTemplate(c.ClosedTmpl, home); err != nil {
+		return fmt.Errorf("closedTemplate: %w", err)
+	}
+	return nil
+}
+
+// tilde is path with a leading ~ as home.
+func tilde(path, home string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		return filepath.Join(home, path[1:])
+	}
+	return path
 }
 
 // saveOrLog is save for the background loops, which have nobody to answer; callers hold mu.
@@ -1230,26 +1332,36 @@ func (b *Board) handlePull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"status": "started", "areas": ids})
 }
 
-// mergePatch returns t with patch's fields over it. jiraStatus merges per key, so updating one
-// ticket keeps the others.
+// mergePatch returns t with patch's fields over it. jiraStatus and meeting merge per key, so updating one
+// ticket keeps the others, and writing a meeting's brief keeps its time.
 func mergePatch(t *Task, patch map[string]json.RawMessage) (Task, error) {
-	if raw, ok := patch["jiraStatus"]; ok {
-		var m map[string]string
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return Task{}, fmt.Errorf("jiraStatus: %w", err)
-		}
-		merged := map[string]string{}
-		maps.Copy(merged, t.JiraStatus)
-		maps.Copy(merged, m)
-		data, err := json.Marshal(merged)
-		if err != nil {
-			return Task{}, fmt.Errorf("jiraStatus: %w", err)
-		}
-		patch["jiraStatus"] = data
-	}
 	var fields map[string]json.RawMessage
 	if err := remarshal(t, &fields); err != nil {
 		return Task{}, err
+	}
+	for _, k := range []string{"jiraStatus", "meeting"} {
+		raw, ok := patch[k]
+		if !ok {
+			continue
+		}
+		var merged, m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return Task{}, fmt.Errorf("%s: %w", k, err)
+		}
+		if fields[k] != nil {
+			if err := json.Unmarshal(fields[k], &merged); err != nil {
+				return Task{}, fmt.Errorf("%s: %w", k, err)
+			}
+		}
+		if merged == nil {
+			merged = map[string]json.RawMessage{}
+		}
+		maps.Copy(merged, m)
+		data, err := json.Marshal(merged)
+		if err != nil {
+			return Task{}, fmt.Errorf("%s: %w", k, err)
+		}
+		patch[k] = data
 	}
 	maps.Copy(fields, patch)
 	var next Task
@@ -1299,6 +1411,8 @@ func (b *Board) badField(t *Task) string {
 		return kinds != 1 || strings.TrimSpace(tr.Do) == ""
 	}):
 		return "triggers: each needs do and one of on (a branch), jiraStatus or at"
+	case t.Meeting != nil && t.Meeting.Start.IsZero():
+		return "meeting: needs start, an RFC 3339 time"
 	}
 	return ""
 }
@@ -2378,7 +2492,7 @@ const mcpInstructions = "Hirdman is Eugene's task board. A conversation it start
 	"which names the task and its id and asks for one report. Once that report is posted the board sees nothing more of the " +
 	"conversation, whether it goes on in the board's pane or was resumed elsewhere (claude --resume, claude.ai). So from then on, " +
 	"end every turn that did more work on the task with note_task: 1-3 plain lines on what changed; and call update_task when " +
-	"its status, waitingFor, story or Eugene's next step changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
+	"its status, waitingFor, story, Eugene's next step, title or labels changed. To ask Eugene something on the task, use ask_board: he answers on the board. " +
 	"In a conversation the board did not start on a task, leave these tools alone."
 
 var mcpTools = func() []map[string]any {
@@ -2391,7 +2505,8 @@ var mcpTools = func() []map[string]any {
 		tool("note_task", "Add an entry to a Hirdman task's history.",
 			map[string]any{"task": str("the task's id"), "text": str("1-3 plain lines on what changed")}),
 		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, next (what Eugene has to do next, one line), "+
-			"triggers (replaces the task's), as the board's PUT /api/tasks/{id} does.",
+			"title (a short name of the thing), who, urgency and importance (high|medium|low), tags (the card's labels), jira (its keys), "+
+			"links ([{label, url}]), triggers, meeting ({start, end, url, brief, notes}, merged per field); a list replaces the task's. As the board's PUT /api/tasks/{id} does.",
 			map[string]any{"task": str("the task's id"), "fields": map[string]any{"type": "object"}}),
 		{"name": "ask_board", "description": "Ask Eugene on a Hirdman task's card, as AskUserQuestion asks in the terminal, while " +
 			"the board's session on it runs: the call waits until he answers there, hours maybe, and returns his answers, or says to ask in the terminal.",
@@ -2773,7 +2888,7 @@ func main() { //nolint:funlen // one setup step after another
 		window:   os.Getenv("HIRDMAN_SESSION_IN") == "window",
 		clean:    os.Getenv("HIRDMAN_CLEAN_MERGED") == "1",
 		jira:     os.Getenv("HIRDMAN_JIRA_UPDATES") == "1",
-		closed:   os.Getenv("HIRDMAN_CLOSED_DIR"),
+		closed:   tilde(os.Getenv("HIRDMAN_CLOSED_PATH"), home),
 		selfURL:  env("HIRDMAN_URL", "http://localhost"+addr),
 		triage:   make(chan struct{}, 1),
 		wake:     make(chan struct{}, 1),
@@ -2782,8 +2897,8 @@ func main() { //nolint:funlen // one setup step after another
 		env:      base,
 		restart:  make(chan struct{}, 1),
 	}
-	if b.closed == "~" || strings.HasPrefix(b.closed, "~/") {
-		b.closed = filepath.Join(home, b.closed[1:])
+	if b.copyTmpl, err = copyTemplate(os.Getenv("HIRDMAN_CLOSED_TEMPLATE"), home); err != nil {
+		log.Fatal(err)
 	}
 	if slices.Equal(b.terminal, []string{"wezterm"}) {
 		b.terminal = nil
@@ -2885,7 +3000,8 @@ type Config struct {
 	SessionIn   string               `toml:"sessionIn,omitempty"`
 	CleanMerged string               `toml:"cleanMerged,omitempty"`
 	JiraUpdates string               `toml:"jiraUpdates,omitempty"`
-	ClosedDir   string               `toml:"closedDir,omitempty"`
+	ClosedPath  string               `toml:"closedPath,omitempty"`
+	ClosedTmpl  string               `toml:"closedTemplate,omitempty"`
 	IssueURL    string               `toml:"issueUrl,omitempty"`
 	PRURL       string               `toml:"prUrl,omitempty"`
 	URL         string               `toml:"url,omitempty"`
@@ -2901,7 +3017,7 @@ type Config struct {
 func (c *Config) settings() map[string]*string {
 	return map[string]*string{"HIRDMAN_BRIEF_EVERY": &c.BriefEvery, "HIRDMAN_PULL": &c.Pull, "HIRDMAN_JIRA_POLL": &c.JiraPoll, "HIRDMAN_GITHUB_POLL": &c.GitHubPoll,
 		"HIRDMAN_ISSUE_KEY": &c.IssueKey, "HIRDMAN_TERMINAL": &c.Terminal,
-		"HIRDMAN_SESSION_IN": &c.SessionIn, "HIRDMAN_CLEAN_MERGED": &c.CleanMerged, "HIRDMAN_JIRA_UPDATES": &c.JiraUpdates, "HIRDMAN_CLOSED_DIR": &c.ClosedDir, "HIRDMAN_ISSUE_URL": &c.IssueURL,
+		"HIRDMAN_SESSION_IN": &c.SessionIn, "HIRDMAN_CLEAN_MERGED": &c.CleanMerged, "HIRDMAN_JIRA_UPDATES": &c.JiraUpdates, "HIRDMAN_CLOSED_PATH": &c.ClosedPath, "HIRDMAN_CLOSED_TEMPLATE": &c.ClosedTmpl, "HIRDMAN_ISSUE_URL": &c.IssueURL,
 		"HIRDMAN_PR_URL": &c.PRURL, "HIRDMAN_URL": &c.URL}
 }
 
@@ -3043,6 +3159,9 @@ func (b *Board) checkConfig(c *Config) ([]Area, error) {
 	}
 	if _, err := regexp.Compile(c.IssueKey); err != nil {
 		return nil, fmt.Errorf("issueKey: %w", err)
+	}
+	if err := checkClosed(c, b.home); err != nil {
+		return nil, err
 	}
 	if c.SessionIn != "" && c.SessionIn != "tab" && c.SessionIn != "window" {
 		return nil, fmt.Errorf("sessionIn: %q, want tab or window", c.SessionIn)

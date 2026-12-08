@@ -36,41 +36,63 @@ func savedTask(t *testing.T, b *Board, id string) string {
 	return string(data)
 }
 
-// A new store imports the state.json beside it once; a save writes the tasks that changed, drops the gone ones, and keeps
-// a Markdown copy of each closed task in the closed folder.
+// A new store imports the state.json beside it once; a save writes the tasks that changed and drops the gone ones, and
+// keeps a copy of each closed task at its closedPath, moving it when a value in the path changes.
 func TestStore(t *testing.T) {
 	dir := t.TempDir()
 	closed := filepath.Join(dir, "closed")
 	legacy := filepath.Join(dir, "state.json")
 	if err := os.WriteFile(legacy, []byte(`{"brief": {"day": "mon"}, "tasks": {"a": {"id": "a", "title": "A", "status": "todo"},
-		"c": {"id": "c", "title": "C", "status": "done", "jira": ["X-1"], "history": [{"actor": "agent", "kind": "act", "text": "merged #3"}]}}}`), 0o600); err != nil {
+		"c": {"id": "c", "title": "C", "status": "done", "urgency": "high", "doneAt": "2026-12-08T10:00:00Z", "jira": ["X-1"],
+		"links": [{"url": "https://x/1"}], "history": [{"actor": "agent", "kind": "act", "text": "merged #3"}]}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	b := &Board{path: filepath.Join(dir, "state.db"), closed: closed}
+	tmpl, err := copyTemplate("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Board{path: filepath.Join(dir, "state.db"), closed: filepath.Join(closed, "{year}-{month}", "{urgency}-{id}.md"), copyTmpl: tmpl}
 	if err := b.load(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(legacy + ".imported"); err != nil || len(b.st.Tasks) != 2 || b.st.Brief["day"] != "mon" {
 		t.Fatalf("import: %v, %d tasks, brief %v", err, len(b.st.Tasks), b.st.Brief)
 	}
-	if md, err := os.ReadFile(filepath.Join(closed, "c.md")); err != nil || !strings.HasPrefix(string(md), "# C\n") ||
-		!strings.Contains(string(md), "- **jira:** X-1") || !strings.Contains(string(md), "merged #3") {
-		t.Errorf("c.md: %v\n%s", err, md)
+	copies := func() []string {
+		var got []string
+		_ = filepath.WalkDir(closed, func(path string, d os.DirEntry, _ error) error {
+			if d != nil && !d.IsDir() {
+				rel, _ := filepath.Rel(closed, path)
+				got = append(got, rel)
+			}
+			return nil
+		})
+		return got
 	}
-	if _, err := os.Stat(filepath.Join(closed, "a.md")); !os.IsNotExist(err) {
-		t.Errorf("an open task copied: %v", err)
+	if got := copies(); !slices.Equal(got, []string{"2026-12/high-c.md"}) {
+		t.Errorf("copies %v, want the closed task's alone", got)
+	}
+	if md, err := os.ReadFile(filepath.Join(closed, "2026-12", "high-c.md")); err != nil || !strings.HasPrefix(string(md), "# C\n") ||
+		!strings.Contains(string(md), "- **jira:** X-1") || !strings.Contains(string(md), "[https://x/1](https://x/1)") ||
+		!strings.Contains(string(md), "· agent · act\n\nmerged #3") {
+		t.Errorf("c's copy: %v\n%s", err, md)
 	}
 
-	b.st.Tasks["a"].Status = "done"
-	delete(b.st.Tasks, "c")
+	b.st.Tasks["c"].Urgency = "low" // moves its copy
+	b.st.Tasks["a"].Status, b.st.Tasks["a"].UpdatedAt = "dropped", time.Date(2026, 11, 2, 0, 0, 0, 0, time.Local)
 	if err := b.save(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(closed, "a.md")); err != nil {
-		t.Errorf("a closed now, not copied: %v", err)
+	if got := copies(); !slices.Equal(got, []string{"2026-11/medium-a.md", "2026-12/low-c.md"}) {
+		t.Errorf("copies %v, want a's and c's moved one", got)
 	}
-	if _, err := os.Stat(filepath.Join(closed, "c.md")); !os.IsNotExist(err) {
-		t.Errorf("a gone task's copy kept: %v", err)
+	b.st.Tasks["c"].Status = "todo" // reopened
+	delete(b.st.Tasks, "a")
+	if err := b.save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := copies(); len(got) != 0 {
+		t.Errorf("copies %v, want none: one task gone, one reopened", got)
 	}
 	if err := b.db.Close(); err != nil {
 		t.Fatal(err)
@@ -79,8 +101,35 @@ func TestStore(t *testing.T) {
 	if err := b.load(); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.st.Tasks) != 1 || b.st.Tasks["a"].Status != "done" || b.st.Brief["day"] != "mon" {
-		t.Errorf("reloaded: %v, brief %v; want a done, brief kept", b.st.Tasks, b.st.Brief)
+	if len(b.st.Tasks) != 1 || b.st.Tasks["c"].Status != "todo" || b.st.Brief["day"] != "mon" {
+		t.Errorf("reloaded: %v, brief %v; want c open, brief kept", b.st.Tasks, b.st.Brief)
+	}
+}
+
+// closedPath fills its placeholders with values that can't add or climb a folder; a template file replaces closedFormat.
+func TestClosedCopy(t *testing.T) {
+	task := &Task{ID: "x", Title: "a/b: c", Area: "..", Status: "done", Urgency: "high", Importance: "low", UpdatedAt: time.Date(2026, 12, 9, 0, 0, 0, 0, time.Local)}
+	if got := closedPath("/n/{area}/{source}/{week}/{importance}-{title}.md", task); got != "/n/-/brief/2026-12-07/low-a-b: c.md" {
+		t.Errorf("closedPath = %q", got)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "t.tmpl")
+	if err := os.WriteFile(file, []byte(`{{.ID}} {{.Status}} {{join .Jira "+"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := copyTemplate("~/t.tmpl", dir)
+	var out bytes.Buffer
+	if task.Jira = []string{"A-1", "B-2"}; err != nil || tmpl.Execute(&out, task) != nil || out.String() != "x done A-1+B-2" {
+		t.Errorf("template: %v, %q", err, out.String())
+	}
+	b := &Board{home: dir}
+	for _, c := range []Config{{ClosedPath: "notes/{id}.md"}, {ClosedPath: "~/{project}.md"}, {ClosedTmpl: "~/none"}} {
+		if _, err := b.checkConfig(&c); err == nil {
+			t.Errorf("checkConfig(%+v) = nil, want an error", c)
+		}
+	}
+	if _, err := b.checkConfig(&Config{ClosedPath: "~/{area}/{id}.md", ClosedTmpl: "~/t.tmpl"}); err != nil {
+		t.Errorf("checkConfig: %v", err)
 	}
 }
 
@@ -193,10 +242,10 @@ func TestAreas(t *testing.T) {
 		t.Fatal(err)
 	}
 	two, three := 2, 3
-	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "", "https://github.com/o/work/pull/", Use{}, 6 * time.Hour, &three},
-		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "2", "https://kith/issues/", "https://kith/pull/", Use{}, time.Hour, &two},
-		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "", "https://env/pull/", Use{}, 6 * time.Hour, &three},
-		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "", "https://env/pull/", Use{}, 0, &three}}
+	want := []Area{{"work", "Work", work, defaultRoadmap, brief, nil, nil, "", "", "", "https://github.com/o/work/pull/", Use{}, nil, 6 * time.Hour, &three},
+		{"kith", "Kith", kith, defaultRoadmap, defaultRuns, nil, nil, "1h", "2", "https://kith/issues/", "https://kith/pull/", Use{}, nil, time.Hour, &two},
+		{"nixos", "nixos", "/home/dev/nixos", defaultRoadmap, []Run{}, nil, nil, "", "", "", "https://env/pull/", Use{}, nil, 6 * time.Hour, &three},
+		{"personal", "Personal", "/home", defaultRoadmap, defaultRuns, nil, nil, "0", "", "", "https://env/pull/", Use{}, nil, 0, &three}}
 	if !reflect.DeepEqual(areas, want) {
 		t.Errorf("parseAreas = %v, want %v", areas, want)
 	}
@@ -421,6 +470,17 @@ func TestMergePatch(t *testing.T) {
 	}
 	if _, err := mergePatch(cur, map[string]json.RawMessage{"jiraStatus": json.RawMessage(`"Done"`)}); err == nil {
 		t.Error("a jiraStatus that is not a map was accepted")
+	}
+}
+
+func TestMergePatchMeeting(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	met, err := mergePatch(&Task{Meeting: &Meeting{Start: start, URL: "https://meet/x"}}, map[string]json.RawMessage{"meeting": json.RawMessage(`{"brief": "b"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := met.Meeting; !m.Start.Equal(start) || m.URL != "https://meet/x" || m.Brief != "b" {
+		t.Errorf("meeting = %+v, want the brief added and start and url kept", m)
 	}
 }
 
@@ -2384,11 +2444,11 @@ func TestMCP(t *testing.T) {
 	if res := tool("note_task", `{"task":"t1","text":"fixed the flake"}`); res["isError"] != false {
 		t.Errorf("note_task: %v", res)
 	}
-	if res := tool("update_task", `{"task":"t1","fields":{"status":"waiting","waitingFor":"PR review"}}`); res["isError"] != false {
+	if res := tool("update_task", `{"task":"t1","fields":{"status":"waiting","waitingFor":"PR review","title":"Flaky test","tags":["ci"]}}`); res["isError"] != false {
 		t.Errorf("update_task: %v", res)
 	}
 	tk := b.st.Tasks["t1"]
-	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || len(tk.History) != 2 ||
+	if tk.Status != "waiting" || tk.WaitingFor != "PR review" || tk.Title != "Flaky test" || !slices.Equal(tk.Tags, []string{"ci"}) || len(tk.History) != 2 ||
 		tk.History[0] != (Entry{At: tk.History[0].At, Actor: "agent", Kind: "message", Text: "fixed the flake"}) {
 		t.Errorf("task %+v", tk)
 	}
