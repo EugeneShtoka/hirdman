@@ -4,13 +4,14 @@
 //
 // Config: HIRDMAN_CONFIG (~/.config/hirdman/config.toml), see Config: the MCP servers, [mcp.<name>] with "command" and
 // "args" or "url", see MCPServer; the board's areas, [[areas]] with "id", "name", "dir", "roadmap", "mcp", "briefEvery", "pull",
-// "issueUrl", "prUrl", [areas.use], [[areas.runs]] and [[areas.feeds]], the board's areas and the folders their sessions
+// "issueUrl", "prUrl", "calendars", [areas.use], [[areas.runs]] and [[areas.feeds]], the board's areas and the folders their sessions
 // run in; roadmap: the files the roadmap run reads, see defaultRoadmap; mcp: the [mcp] servers its agents get, and only
 // those, unset is the folder's own; briefEvery: how often the area is briefed, a Go duration, default briefEvery, unset or
 // 0 only by the board's button, see scheduleBrief; pull: how many open tasks the area keeps, the roadmap run adding new
 // ones only up to it, default pull, unset no limit, see duePulls; issueUrl / prUrl: the area's link bases, default issueUrl / prUrl; prUrl
 // first defaults to its folder's GitHub origin; use: the agents its jobs run on, over the board's [use]; runs: what its
-// brief is, see Run; feeds: the MCP tools whose messages are its issue updates, see Feed. [agents.<name>] and [use]: the
+// brief is, see Run; feeds: the MCP tools whose messages are its issue updates, see Feed; calendars: the Google calendars
+// the sweep reads its meetings from, see Calendar. [agents.<name>] and [use]: the
 // agents and which one each job runs on, see Agent and Use. [hosts.<name>]: terminal multiplexers sessions can run in,
 // see Host. [decisions]: the tiers each question the board decides on its own goes through, see Chain and decide. And the board's settings, each of which its env var, set, wins
 // over: briefEvery (HIRDMAN_BRIEF_EVERY), pull (HIRDMAN_PULL), jiraPoll (HIRDMAN_JIRA_POLL: how often feeds are read), githubPoll
@@ -128,10 +129,21 @@ type Task struct {
 	Messages   []map[string]string `json:"messages,omitempty"`   // the story's messages: {label, room, event, url}, opened at url, else in kith
 	Files      []string            `json:"files,omitempty"`      // Eugene's attachments: absolute paths under files/<id> next to the state file
 	Triggers   []Trigger           `json:"triggers,omitempty"`   // what Eugene wants done once something happens, see fireTriggers
+	Meeting    *Meeting            `json:"meeting,omitempty"`    // the calendar event it prepares for, on the Meetings tab
 	DoneAt     *time.Time          `json:"doneAt,omitempty"`
 	UpdatedAt  time.Time           `json:"updatedAt"`
 	History    []Entry             `json:"history"`
 	Job        *Job                `json:"job,omitempty"`
+}
+
+// Meeting is a calendar event, as the sweep writes it: when, the link to join, the brief written before it and the
+// notes (summary, decisions) after. Its fields merge one by one, so writing the brief keeps the rest.
+type Meeting struct {
+	Start time.Time  `json:"start"`
+	End   *time.Time `json:"end,omitempty"`
+	URL   string     `json:"url,omitempty"`
+	Brief string     `json:"brief,omitempty"`
+	Notes string     `json:"notes,omitempty"`
 }
 
 // Trigger is a session Eugene sets up ahead: once a pull request the task links reaches branch On, one of the
@@ -214,8 +226,16 @@ type Area struct {
 	IssueURL   string        `json:"issueUrl,omitempty" toml:"issueUrl,omitempty"`
 	PRURL      string        `json:"prUrl,omitempty" toml:"prUrl,omitempty"`
 	Use        Use           `json:"use,omitzero" toml:"use,omitempty"`
+	Calendars  []Calendar    `json:"calendars,omitempty" toml:"calendars,omitempty"`
 	every      time.Duration // BriefEvery, parsed; 0 is never on schedule
 	pull       *int          // Pull, parsed; nil is no limit
+}
+
+// Calendar is one Google calendar an area's meetings come from: the account it's on and its name there, e.g.
+// {account = "e.shtoka@gmail.com", name = "Professional"}; the board only passes it on to the sweep.
+type Calendar struct {
+	Account string `json:"account" toml:"account"`
+	Name    string `json:"name" toml:"name"`
 }
 
 // Run is one agent run of an area's brief: Prompt, run in the area's folder, or the built-in "roadmap" run, which keeps a
@@ -1298,26 +1318,36 @@ func (b *Board) handlePull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"status": "started", "areas": ids})
 }
 
-// mergePatch returns t with patch's fields over it. jiraStatus merges per key, so updating one
-// ticket keeps the others.
+// mergePatch returns t with patch's fields over it. jiraStatus and meeting merge per key, so updating one
+// ticket keeps the others, and writing a meeting's brief keeps its time.
 func mergePatch(t *Task, patch map[string]json.RawMessage) (Task, error) {
-	if raw, ok := patch["jiraStatus"]; ok {
-		var m map[string]string
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return Task{}, fmt.Errorf("jiraStatus: %w", err)
-		}
-		merged := map[string]string{}
-		maps.Copy(merged, t.JiraStatus)
-		maps.Copy(merged, m)
-		data, err := json.Marshal(merged)
-		if err != nil {
-			return Task{}, fmt.Errorf("jiraStatus: %w", err)
-		}
-		patch["jiraStatus"] = data
-	}
 	var fields map[string]json.RawMessage
 	if err := remarshal(t, &fields); err != nil {
 		return Task{}, err
+	}
+	for _, k := range []string{"jiraStatus", "meeting"} {
+		raw, ok := patch[k]
+		if !ok {
+			continue
+		}
+		var merged, m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return Task{}, fmt.Errorf("%s: %w", k, err)
+		}
+		if fields[k] != nil {
+			if err := json.Unmarshal(fields[k], &merged); err != nil {
+				return Task{}, fmt.Errorf("%s: %w", k, err)
+			}
+		}
+		if merged == nil {
+			merged = map[string]json.RawMessage{}
+		}
+		maps.Copy(merged, m)
+		data, err := json.Marshal(merged)
+		if err != nil {
+			return Task{}, fmt.Errorf("%s: %w", k, err)
+		}
+		patch[k] = data
 	}
 	maps.Copy(fields, patch)
 	var next Task
@@ -1367,6 +1397,8 @@ func (b *Board) badField(t *Task) string {
 		return kinds != 1 || strings.TrimSpace(tr.Do) == ""
 	}):
 		return "triggers: each needs do and one of on (a branch), jiraStatus or at"
+	case t.Meeting != nil && t.Meeting.Start.IsZero():
+		return "meeting: needs start, an RFC 3339 time"
 	}
 	return ""
 }
@@ -2460,7 +2492,7 @@ var mcpTools = func() []map[string]any {
 			map[string]any{"task": str("the task's id"), "text": str("1-3 plain lines on what changed")}),
 		tool("update_task", "Merge fields into a Hirdman task: status (todo|doing|waiting|done|dropped), waitingFor, summary, next (what Eugene has to do next, one line), "+
 			"title (a short name of the thing), who, urgency and importance (high|medium|low), tags (the card's labels), jira (its keys), "+
-			"links ([{label, url}]), triggers; a list replaces the task's. As the board's PUT /api/tasks/{id} does.",
+			"links ([{label, url}]), triggers, meeting ({start, end, url, brief, notes}, merged per field); a list replaces the task's. As the board's PUT /api/tasks/{id} does.",
 			map[string]any{"task": str("the task's id"), "fields": map[string]any{"type": "object"}}),
 		{"name": "ask_board", "description": "Ask Eugene on a Hirdman task's card, as AskUserQuestion asks in the terminal, while " +
 			"the board's session on it runs: the call waits until he answers there, hours maybe, and returns his answers, or says to ask in the terminal.",

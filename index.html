@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
 <style>
-/* Layout: header (headline, filter, settings + progress), then three tabs: Focus (what needs Eugene, one item at a time), Tickets (new task, four status lanes) and History (one Monday–Sunday week at a time, from the week files). A task opens in a dialog with its story, history and actions; ⚙ opens the settings in it. */
+/* Layout: header (headline, filter, settings + progress), then four tabs: Focus (what needs Eugene, one item at a time), Tickets (new task, four status lanes), Meetings (the tasks' calendar events, with their briefs and notes) and History (one Monday–Sunday week at a time, from the week files). A task opens in a dialog with its story, history and actions; ⚙ opens the settings in it. */
 :root {
   --bg: #f3f5f8; --surface: #ffffff; --ink: #172033; --muted: #5b6577; --line: #dde2ea;
   --accent: #2f5bd3; --accent-soft: #e6ecfb;
@@ -43,7 +43,7 @@ body { margin: 0; background: var(--bg); color: var(--ink); font: 0.875rem/1.5 v
   padding-left: max(clamp(1rem, 2vw, 2rem), env(safe-area-inset-left, 0rem)); padding-right: max(clamp(1rem, 2vw, 2rem), env(safe-area-inset-right, 0rem));
   display: grid; gap: 1.25rem; }
 .tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid var(--line); }
-.tab { all: unset; cursor: pointer; font: 600 0.875rem var(--body); color: var(--muted); padding: 0.5rem 0.875rem; border-bottom: 0.125rem solid transparent; margin-bottom: -1px; }
+.tab { all: unset; cursor: pointer; white-space: nowrap; font: 600 0.875rem var(--body); color: var(--muted); padding: 0.5rem 0.875rem; border-bottom: 0.125rem solid transparent; margin-bottom: -1px; }
 .tab:hover { color: var(--ink); }
 .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
 .tab:focus-visible { outline: 0.125rem solid var(--accent); outline-offset: -0.125rem; }
@@ -230,6 +230,7 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" id="tab-focus" aria-controls="focus">Focus <span class="count" id="n-focus"></span></button>
     <button class="tab" role="tab" id="tab-tickets" aria-controls="lanes">Tickets <span class="count" id="n-tickets"></span></button>
+    <button class="tab" role="tab" id="tab-meetings" aria-controls="meetings">Meetings <span class="count" id="n-meetings"></span></button>
     <button class="tab" role="tab" id="tab-history" aria-controls="log">History <span class="count" id="n-history"></span></button>
   </div>
   <div class="toolbar" id="toolbar">
@@ -242,6 +243,7 @@ select { font: 0.875rem var(--body); color: var(--ink); background: var(--bg); b
     <div class="btns" id="fo-btns"></div>
   </section>
   <div class="lanes" id="lanes" role="tabpanel" aria-labelledby="tab-tickets"></div>
+  <section class="log" id="meetings" role="tabpanel" aria-labelledby="tab-meetings"><ol class="tl" id="mt-list"></ol></section>
   <section class="log" id="log" role="tabpanel" aria-labelledby="tab-history">
     <div class="weeknav"><button class="btn" id="wk-prev">‹ Earlier week</button><b id="wk-label"></b><button class="btn" id="wk-next">Later week ›</button></div>
     <ol class="tl" id="activity"></ol>
@@ -428,7 +430,26 @@ function render() {
   $("run-brief").textContent = hide.area.length ? `Brief ${shown.length === 1 ? shown[0][1] : shown.length + " projects"} now` : "Run brief now";
   $("run-brief").disabled = !shown.length;
   renderFocus();
+  renderMeetings();
   if (openId) renderDialog(false);
+}
+
+// Meetings: the shown tasks with a calendar event, upcoming soonest first, then past ones newest first, each with its
+// join link, the brief written before it and the notes after.
+function renderMeetings() {
+  const now = new Date(), ms = state.tasks.filter((t) => t.meeting && visible(t)), over = (t) => new Date(t.meeting.end || t.meeting.start) < now;
+  const next = ms.filter((t) => !over(t)).sort((a, b) => a.meeting.start.localeCompare(b.meeting.start));
+  const past = ms.filter(over).sort((a, b) => b.meeting.start.localeCompare(a.meeting.start));
+  $("n-meetings").textContent = next.length || "";
+  let day = "";
+  const row = (t) => {
+    const m = t.meeting, d = ymd(new Date(m.start)), head = d === day ? "" : `<li class="day">${d === today ? "Today" : new Date(m.start).toLocaleDateString("en-GB", { weekday: "long" })} ${dm(d)}</li>`;
+    day = d;
+    const part = (label, text) => text ? `<br><span class="who">${label}</span><br><span class="txt">${linkify(text, t.area)}</span>` : "";
+    return head + `<li><time title="${esc(m.start)}">${hm(m.start)}${m.end ? "–" + hm(m.end) : ""}</time><span><button type="button" class="link" data-id="${esc(t.id)}">${esc(t.title)}</button>${t.area !== "work" ? ` <span class="pill">${esc(areaName(t.area))}</span>` : ""}${m.url ? ` · <a href="${esc(m.url)}" target="_blank" rel="noopener">Join</a>` : ""}${part("Brief", m.brief)}${part("Notes", m.notes)}</span></li>`;
+  };
+  const list = (rows, label) => { day = ""; return rows.length ? `<li class="day">${label}</li>` + rows.map(row).join("") : ""; };
+  put($("mt-list"), list(next, "Upcoming") + list(past, "Past") || `<li><time>—</time><span class="hint">No meetings. The sweep adds them from each project's calendars.</span></li>`);
 }
 
 // Focus shows one item, kept by id so an update doesn't move it; once it leaves the queue (answered, dropped) the next takes its place.
@@ -987,10 +1008,10 @@ async function saveSettings(e) {
 }
 $("settings").addEventListener("click", async () => { await renderSettings(); $("dlg").showModal(); });
 // A tab picked by hand lives in the URL hash, so a reload or a bookmark keeps it; Tickets has none. "" shows no tab yet.
-const hashTab = () => ({ "#focus": "focus", "#history": "history" })[location.hash] || "tickets";
+const hashTab = () => ({ "#focus": "focus", "#meetings": "meetings", "#history": "history" })[location.hash] || "tickets";
 function showTab(tab = hashTab()) {
-  for (const k of ["focus", "tickets", "history"]) $("tab-" + k).setAttribute("aria-selected", tab === k);
-  $("focus").hidden = tab !== "focus"; $("lanes").hidden = $("toolbar").hidden = tab !== "tickets"; $("log").hidden = tab !== "history";
+  for (const k of ["focus", "tickets", "meetings", "history"]) $("tab-" + k).setAttribute("aria-selected", tab === k);
+  $("focus").hidden = tab !== "focus"; $("meetings").hidden = tab !== "meetings"; $("lanes").hidden = $("toolbar").hidden = tab !== "tickets"; $("log").hidden = tab !== "history";
   if (tab === "history") loadLog();
 }
 
@@ -1039,6 +1060,11 @@ document.addEventListener("keydown", (e) => {
 });
 $("tab-tickets").addEventListener("click", () => { history.replaceState(null, "", location.pathname + location.search); showTab(); });
 $("tab-history").addEventListener("click", () => { history.replaceState(null, "", "#history"); showTab(); });
+$("tab-meetings").addEventListener("click", () => { history.replaceState(null, "", "#meetings"); showTab(); });
+$("meetings").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-id]"); if (!b) return;
+  openId = b.dataset.id; renderDialog(true); $("dlg").showModal();
+});
 let pickTab = !location.hash;
 showTab(pickTab ? "" : undefined);
 refresh();
