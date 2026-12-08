@@ -113,6 +113,17 @@ details.fold > summary { cursor: pointer; }
 details.fold > summary h3 { display: inline; }
 details.fold .count { font: 500 0.75rem var(--mono); color: var(--muted); }
 details.fold ul { margin: 0.5rem 0 0; padding-left: 1.25rem; display: grid; gap: 0.25rem; }
+/* The Diff fold: a task's pull request diff, one row per line, wrapped; a click opens a comment box under the row. */
+.diff { display: grid; margin-top: 0.5rem; font: 0.75rem/1.45 var(--mono); border: 1px solid var(--line); border-radius: 0.5rem; max-height: 60vh; overflow-y: auto; }
+.dl { display: grid; grid-template-columns: 4.5ch minmax(0, 1fr); gap: 0.5rem; padding: 0 0.5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dl[data-at] { cursor: pointer; }
+.dl[data-at]:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+.dl .ln { color: var(--muted); text-align: right; user-select: none; }
+.dl.add { background: var(--ok-soft); }
+.dl.del { background: var(--crit-soft); }
+.dl.file { display: block; font-weight: 600; padding: 0.375rem 0.5rem; background: var(--accent-soft); }
+.dl.hunk { display: block; color: var(--muted); }
+.diff textarea.dc { min-height: 3rem; border-radius: 0; border-inline: 0; }
 .trigs details[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .trigs .fired-at { font: 0.75rem var(--mono); color: var(--muted); white-space: nowrap; }
 /* The filter: a dropdown of checkbox groups; what's unchecked is hidden. Each row's "only" shows on hover or focus. */
@@ -512,6 +523,9 @@ function renderDialog(fresh) {
       <ul class="trigs" id="d-trigs"></ul>
       ${trigField('<button type="button" class="btn" id="f-trig-add">Add trigger</button>')}</div>
     <details class="fold" id="d-why"><summary><h3>Why it's still open</h3></summary><ul id="d-why-list"></ul></details>
+    <details class="fold" id="d-diff"><summary><h3>Diff</h3> <span class="count" id="d-diff-n"></span></summary>
+      <div class="hint" style="margin-top:0.5rem">The open pull request's worktree against its base branch, uncommitted changes too. Click a line to comment on it; Send passes the comments to the task's agent session.</div>
+      <div class="diff" id="d-diff-body"></div></details>
     <details class="fold"><summary><h3>History</h3> <span class="count" id="d-hist-n"></span></summary><ol class="tl" id="d-hist" style="margin-top:0.5rem"></ol></details>
     <div class="actions">
       <div id="d-busy" style="display:contents"></div>
@@ -551,6 +565,7 @@ function renderDialog(fresh) {
   // Suggest every tag in use that this task doesn't have yet.
   put($("tag-list"), allTags().filter((g) => !(t.tags || []).includes(g)).map((g) => `<option value="${esc(g)}">`).join(""));
   $("d-why").hidden = t.status === "done" || t.status === "dropped";
+  $("d-diff").hidden = !(t.links || []).some((l) => /github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/.test(l.url));
   put($("d-why-list"), whyOpen(t).map((r) => `<li>${r}</li>`).join(""));
   put($("d-hist-n"), String((t.history || []).length));
   put($("d-hist"), (t.history || []).slice().reverse().map((e) =>
@@ -562,6 +577,46 @@ function renderDialog(fresh) {
     ${t.who ? `<button class="btn primary" data-act="reply" ${busy ? "disabled" : ""}>Reply to ${esc(t.who)}</button>` : ""}
     ${late.map((k) => `<button class="btn primary" data-act="qa" data-key="${esc(k)}" ${busy ? "disabled" : ""}>Move ${esc(k)} to QA</button>`).join("")}
     ${endButton(t)}`);
+}
+// loadDiff fills the Diff fold from api/tasks/{id}/diff: a row per line, each that can take a comment knowing its file and line.
+async function loadDiff() {
+  const id = openId, body = $("d-diff-body");
+  if (body.querySelector("textarea")) return; // comments being written outlive closing the fold
+  body.innerHTML = `<div class="dl hunk">Loading…</div>`;
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/diff`).catch(() => null);
+  if (id !== openId) return;
+  if (!r || !r.ok) { body.innerHTML = `<div class="dl err">${esc((r && (await r.json().catch(() => ({}))).error) || "Couldn't read the diff.")}</div>`; return; }
+  let file = "", o = 0, n = 0, head = false, files = 0;
+  const rows = [];
+  for (const l of (await r.text()).split("\n")) {
+    const g = /^diff --git a\/.* b\/(.*)$/.exec(l), h = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
+    if (g) { file = g[1]; head = true; files++; rows.push(`<div class="dl file">${esc(file)}</div>`); }
+    else if (h) { o = +h[1]; n = +h[2]; head = false; rows.push(`<div class="dl hunk">${esc(l)}</div>`); }
+    else if (!head && l && l[0] !== "\\") { // "\ No newline at end of file" isn't a line
+      const k = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "ctx";
+      rows.push(`<div class="dl ${k}" data-at="${esc(k === "del" ? `${file}:${o} (removed)` : `${file}:${n}`)}"><span class="ln">${k === "del" ? o : n}</span><span>${esc(l)}</span></div>`);
+      if (k !== "add") o++;
+      if (k !== "del") n++;
+    }
+  }
+  body.innerHTML = rows.join("") || `<div class="dl hunk">No changes.</div>`;
+  put($("d-diff-n"), String(files));
+}
+// commentLine opens a comment box under diff row dl, or focuses the one it has.
+function commentLine(dl) {
+  let c = dl.nextElementSibling;
+  if (!c || !c.matches("textarea.dc")) {
+    c = document.createElement("textarea");
+    c.className = "dc"; c.placeholder = `Comment on ${dl.dataset.at}`; c.setAttribute("aria-label", c.placeholder);
+    dl.after(c);
+  }
+  c.focus();
+}
+// diffComments is the Diff fold's comments as a prompt: each under its file, line and the line itself, quoted.
+function diffComments() {
+  const cs = [...document.querySelectorAll("#d-diff-body textarea.dc")].filter((c) => c.value.trim())
+    .map((c) => { const dl = c.previousElementSibling; return `${dl.dataset.at}\n> ${dl.lastElementChild.textContent}\n${c.value.trim()}`; });
+  return cs.length ? "Review comments on the diff:\n\n" + cs.join("\n\n") : "";
 }
 // whyOpen is what keeps open task t from closing on its own (the board's settle rule, watch.go), as HTML lines.
 function whyOpen(t) {
@@ -683,7 +738,7 @@ async function apply(r) {
 }
 
 async function act(action, key) {
-  const comment = $("f-comment").value.trim(), err = $("f-err");
+  const comment = [action === "act" ? diffComments() : "", $("f-comment").value.trim()].filter(Boolean).join("\n\n"), err = $("f-err");
   err.hidden = true;
   const failed = await attach(openId);
   if (failed) { err.hidden = false; err.textContent = failed; return; }
@@ -735,6 +790,8 @@ $("lanes").addEventListener("drop", async (e) => {
 });
 $("dlg").addEventListener("click", (e) => {
   if (e.target === $("dlg") || e.target.id === "x") return $("dlg").close();
+  const dl = e.target.closest(".dl[data-at]");
+  if (dl) return commentLine(dl);
   const u = e.target.closest("[data-untag]");
   if (u) return setTags(tagsOf().filter((g) => g !== u.dataset.untag));
   const ut = e.target.closest("[data-untrig]");
@@ -757,6 +814,8 @@ $("dlg").addEventListener("click", (e) => {
   if (b.dataset.act === "delete") return deleteTask();
   act(b.dataset.act, b.dataset.key);
 });
+// toggle doesn't bubble, so the dialog catches it on the way down; the diff is read afresh each time the fold opens.
+$("dlg").addEventListener("toggle", (e) => { if (e.target.id === "d-diff" && e.target.open) loadDiff(); }, true);
 // Close marks the task done, the same PUT as dragging it to Closed.
 async function closeTask() {
   const r = await fetch(`api/tasks/${encodeURIComponent(openId)}?actor=eugene`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "done" }) }).catch(() => null);

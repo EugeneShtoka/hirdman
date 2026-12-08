@@ -1971,6 +1971,56 @@ func (b *Board) handleAct(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, t)
 }
 
+// handleDiff is, for the page's Diff view, the diff of each open pull request task id links against its base
+// branch: its worktree's in the task's folder, uncommitted changes too, else its branch's there (see branchDiff).
+func (b *Board) handleDiff(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	t, ok := b.st.Tasks[r.PathValue("id")]
+	var pages []string
+	var dir string
+	var err error
+	if ok {
+		pages = taskPulls(t)
+		dir, err = b.dirFor(t)
+	}
+	b.mu.Unlock()
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "no such task"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	var diff strings.Builder
+	open := 0
+	for _, page := range pages {
+		var p ghPull
+		if err := ghGet(ghAPIURL(page), &p); err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		if p.State != "open" {
+			continue
+		}
+		open++
+		d, err := branchDiff(dir, p.Head.Ref, p.Base.Ref)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		diff.WriteString(d)
+	}
+	if open == 0 {
+		writeJSON(w, 404, map[string]string{"error": "no open pull request linked"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if _, err := io.WriteString(w, diff.String()); err != nil {
+		log.Printf("handleDiff: %v", err)
+	}
+}
+
 // actRule is what act asks; a trigger's own instruction is done the same way.
 const actRule = `Do the task itself, and what Eugene's guidance asks, as far as it can be done safely now. If that is getting
 missing information, investigate (Jira, chat, code, public API) and answer it yourself; if only a person can answer it,
@@ -2860,6 +2910,7 @@ func (b *Board) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/tasks/{id}/files", b.handleAttach)
 	mux.HandleFunc("GET /api/tasks/{id}/files/{name}", b.handleFile)
 	mux.HandleFunc("POST /api/tasks/{id}/act", b.handleAct)
+	mux.HandleFunc("GET /api/tasks/{id}/diff", b.handleDiff)
 	mux.HandleFunc("POST /api/tasks/{id}/ask", b.handleAsk)
 	mux.HandleFunc("POST /api/tasks/{id}/answer", b.handleAnswer)
 	mux.HandleFunc("POST /api/tasks/{id}/session", b.handleSessionHook)
